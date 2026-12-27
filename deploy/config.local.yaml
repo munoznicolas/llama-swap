@@ -1,0 +1,47 @@
+healthCheckTimeout: 120
+logLevel: info
+logToStdout: "proxy,http"
+
+routing:
+  scheduler:
+    use: fifo
+    settings:
+      fifo:
+        maxStickyRequests: 5
+        maxWaitSeconds: 120
+
+models:
+  qwen4:
+    proxy: "http://127.0.0.1:${PORT}"
+    concurrencyLimit: 50
+    # Contexto conservador (8192) para 32 GB RAM + RTX 3070 8 GB.
+    cmd: |
+      C:\tools\llama.cpp\llama-server.exe
+      --host 127.0.0.1
+      --port ${PORT}
+      -m C:\models\qwen4\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+      --mmproj C:\models\qwen4\mmproj-BF16.gguf
+      -cmoe --moe-cache-fit
+      -ctk q8_0 -ctv q8_0
+      -c 8192
+      -np 1
+      -fa on
+      --image-min-tokens 1024
+    aliases:
+      - "qwen4-vision"
+      - "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+    ttl: 300
+
+  # Ejemplo listo para cuando descargues un segundo modelo en C:\models\:
+  # model-b:
+  #   proxy: "http://127.0.0.1:${PORT}"
+  #   concurrencyLimit: 50
+  #   cmd: |
+  #     C:\tools\llama.cpp\llama-server.exe
+  #     --host 127.0.0.1
+  #     --port ${PORT}
+  #     -m C:\models\model-b\model-b.gguf
+  #     -c 8192
+  #     -np 1
+  #     -fa on
+  #   ttl: 300

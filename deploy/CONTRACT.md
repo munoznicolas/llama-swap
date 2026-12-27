@@ -47,6 +47,16 @@ X-Session-ID: pc-flip-studio
 
 ## 4. Cómo agregar un Modelo B
 
-1. Descargar el GGUF en `qwen-worker` (ej. `C:\models\model-b\model-b.gguf`).
-2. Descomentar y ajustar el bloque `model-b:` en `deploy/config.yaml`.
+1. Descargar el GGUF en `qwen-worker` (ej. `C:\models\model-b\model-b.gguf`) y opcionalmente en tu PC.
+2. Descomentar y ajustar el bloque `model-b:` en `deploy/config.yaml` (y `deploy/config.local.yaml`).
 3. Copiar `deploy/config.yaml` a `qwen-worker:C:\tools\llama-swap\config.yaml` y reiniciar la tarea `\cdrama-qwen4-worker`.
+
+## 5. Modo Pool 2-PC (`pool-proxy`)
+
+Desde tu PC, ejecutá `start-qwen-pool.ps1` para exponer ambos nodos detrás de `http://127.0.0.1:8080`:
+
+- `GET /pool/status` — estado de `qwen-worker` (`:8082` vía SSH) y `local-pc` (`:8081`), modelo cargado y cola.
+- `POST /pool/workers/{name}/pause` — pausa temporalmente una PC (ej. `local-pc` o `qwen-worker` para jugar).
+- `POST /pool/workers/{name}/resume` — reactiva la PC pausada.
+- Cada respuesta incluye el header `X-Pool-Worker` indicando qué PC atendió el pedido.
+

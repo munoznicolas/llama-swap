@@ -1,0 +1,12 @@
+listen: "127.0.0.1:8080"
+maxStickyRequests: 5
+maxWaitSeconds: 120
+
+# Orden de prioridad cuando ambos workers estan libres:
+# 1. qwen-worker (64 GB RAM + RTX 3060 Ti, via tunel SSH en :8082)
+# 2. local-pc    (32 GB RAM + RTX 3070, llama-swap local en :8081)
+workers:
+  - name: qwen-worker
+    url: "http://127.0.0.1:8082"
+  - name: local-pc
+    url: "http://127.0.0.1:8081"
