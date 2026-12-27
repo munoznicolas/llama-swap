@@ -333,7 +333,9 @@ type SchedulerSettings struct {
 }
 
 type FifoConfig struct {
-	Priority map[string]int `yaml:"priority"` // model ID -> priority, default 0
+	Priority          map[string]int `yaml:"priority"`          // model ID -> priority, default 0
+	MaxStickyRequests int            `yaml:"maxStickyRequests"` // max fast-path grants while another model waits, 0 = unlimited
+	MaxWaitSeconds    int            `yaml:"maxWaitSeconds"`    // max seconds a queued model waits before fast-path yields, 0 = unlimited
 }
 
 type RouterConfig struct {

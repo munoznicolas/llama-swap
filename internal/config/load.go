@@ -317,6 +317,12 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 	if config.Routing.Scheduler.Use != "fifo" {
 		return Config{}, fmt.Errorf("routing.scheduler.use: unknown scheduler %q (valid: fifo)", config.Routing.Scheduler.Use)
 	}
+	if config.Routing.Scheduler.Settings.Fifo.MaxStickyRequests < 0 {
+		return Config{}, fmt.Errorf("routing.scheduler.settings.fifo.maxStickyRequests must be >= 0")
+	}
+	if config.Routing.Scheduler.Settings.Fifo.MaxWaitSeconds < 0 {
+		return Config{}, fmt.Errorf("routing.scheduler.settings.fifo.maxWaitSeconds must be >= 0")
+	}
 	if priority := config.Routing.Scheduler.Settings.Fifo.Priority; len(priority) > 0 {
 		// the scheduler looks up priorities by model ID, so resolve aliases
 		byID := make(map[string]int, len(priority))

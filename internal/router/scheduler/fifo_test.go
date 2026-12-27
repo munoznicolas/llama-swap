@@ -1080,3 +1080,104 @@ func TestFIFO_Evictions(t *testing.T) {
 		t.Errorf("Evictions must not start or stop anything")
 	}
 }
+
+func TestFIFO_LoadedModelAffinityAndMaxSticky(t *testing.T) {
+	eff := newFakeEffects()
+	eff.states["a"] = process.StateReady
+	eff.states["b"] = process.StateStopped
+	planner := &stubPlanner{evict: map[string][]string{"b": {"a"}}}
+
+	s := NewFIFO("test", logmon.NewWriter(io.Discard), planner, config.FifoConfig{
+		MaxStickyRequests: 2,
+	}, nil, eff)
+
+	// A1 runs fast-path; B1 queues because A is in-flight.
+	s.OnRequest(req("a"))
+	s.OnRequest(req("b"))
+	if len(eff.grants) != 1 || len(s.queued) != 1 {
+		t.Fatalf("after A1+B1: grants=%d queued=%d want 1,1", len(eff.grants), len(s.queued))
+	}
+
+	// A2 and A3 jump ahead of B1 via fast-path (stickyGrants: 1, 2).
+	s.OnRequest(req("a"))
+	s.OnRequest(req("a"))
+	if len(eff.grants) != 3 || len(s.queued) != 1 {
+		t.Fatalf("after A2+A3: grants=%d queued=%d want 3,1", len(eff.grants), len(s.queued))
+	}
+
+	// A4 hits MaxStickyRequests=2 and must yield (queued behind B1).
+	s.OnRequest(req("a"))
+	if len(eff.grants) != 3 || len(s.queued) != 2 {
+		t.Fatalf("after A4 yield: grants=%d queued=%d want 3,2", len(eff.grants), len(s.queued))
+	}
+	if s.queued[0].Model != "b" || s.queued[1].Model != "a" {
+		t.Fatalf("queue order=%q,%q want b,a", s.queued[0].Model, s.queued[1].Model)
+	}
+
+	// Finish all 3 in-flight A requests; B1 should start its swap while A4 stays queued.
+	s.OnServeDone(ServeDoneEvent{ModelID: "a"})
+	s.OnServeDone(ServeDoneEvent{ModelID: "a"})
+	s.OnServeDone(ServeDoneEvent{ModelID: "a"})
+	if eff.startsFor("b") != 1 {
+		t.Fatalf("StartSwap(b)=%d want 1", eff.startsFor("b"))
+	}
+	if len(s.queued) != 1 || s.queued[0].Model != "a" {
+		t.Fatalf("remaining queue=%v want [a]", s.queued)
+	}
+}
+
+func TestFIFO_AntiStarvationMaxWaitSeconds(t *testing.T) {
+	eff := newFakeEffects()
+	eff.states["a"] = process.StateReady
+	eff.states["b"] = process.StateStopped
+	planner := &stubPlanner{evict: map[string][]string{"b": {"a"}}}
+
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	s := NewFIFO("test", logmon.NewWriter(io.Discard), planner, config.FifoConfig{
+		MaxWaitSeconds: 60,
+	}, nil, eff)
+	s.now = func() time.Time { return now }
+
+	s.OnRequest(reqCh("a"))
+	s.OnRequest(reqCh("b")) // queued at t=0
+
+	// At t=30s, A2 still gets fast-path.
+	now = now.Add(30 * time.Second)
+	s.OnRequest(reqCh("a"))
+	if len(eff.grants) != 2 || len(s.queued) != 1 {
+		t.Fatalf("at t=30s: grants=%d queued=%d want 2,1", len(eff.grants), len(s.queued))
+	}
+
+	// At t=60s, A3 yields so B can swap once A drains.
+	now = now.Add(30 * time.Second)
+	s.OnRequest(reqCh("a"))
+	if len(eff.grants) != 2 || len(s.queued) != 2 {
+		t.Fatalf("at t=60s: grants=%d queued=%d want 2,2", len(eff.grants), len(s.queued))
+	}
+}
+
+func TestFIFO_YieldedRequestResumesWhenWaiterCancels(t *testing.T) {
+	eff := newFakeEffects()
+	eff.states["a"] = process.StateReady
+	eff.states["b"] = process.StateStopped
+	planner := &stubPlanner{evict: map[string][]string{"b": {"a"}}}
+
+	s := NewFIFO("test", logmon.NewWriter(io.Discard), planner, config.FifoConfig{
+		MaxStickyRequests: 1,
+	}, nil, eff)
+
+	s.OnRequest(reqCh("a"))
+	bReq := reqCh("b")
+	s.OnRequest(bReq)
+	s.OnRequest(reqCh("a")) // sticky #1
+	s.OnRequest(reqCh("a")) // yields behind bReq
+	if len(eff.grants) != 2 || len(s.queued) != 2 {
+		t.Fatalf("before cancel: grants=%d queued=%d want 2,2", len(eff.grants), len(s.queued))
+	}
+
+	// B cancels; yielded A must be served immediately without waiting for in-flight A to drain.
+	s.OnCancel(bReq)
+	if len(eff.grants) != 3 || len(s.queued) != 0 {
+		t.Fatalf("after B cancel: grants=%d queued=%d want 3,0", len(eff.grants), len(s.queued))
+	}
+}

@@ -41,12 +41,15 @@ type FIFO struct {
 	cfg     config.FifoConfig
 	effects Effects
 
-	limits   map[string]int
-	costs    map[string]int64
-	active   map[string]*activeSwap
-	reserved map[string]int
-	inFlight map[string]int
-	queued   []HandlerReq
+	limits       map[string]int
+	costs        map[string]int64
+	active       map[string]*activeSwap
+	reserved     map[string]int
+	inFlight     map[string]int
+	queued       []HandlerReq
+	stickyGrants map[string]int
+	queuedSince  map[chan HandlerResp]time.Time
+	now          func() time.Time
 
 	nextGeneration uint64
 }
@@ -67,16 +70,19 @@ func NewFIFO(name string, logger *logmon.Monitor, planner Swapper, cfg config.Fi
 	}
 
 	return &FIFO{
-		name:     name,
-		logger:   logger,
-		planner:  planner,
-		cfg:      cfg,
-		effects:  eff,
-		limits:   limits,
-		costs:    costs,
-		active:   make(map[string]*activeSwap),
-		reserved: make(map[string]int),
-		inFlight: make(map[string]int),
+		name:         name,
+		logger:       logger,
+		planner:      planner,
+		cfg:          cfg,
+		effects:      eff,
+		limits:       limits,
+		costs:        costs,
+		active:       make(map[string]*activeSwap),
+		reserved:     make(map[string]int),
+		inFlight:     make(map[string]int),
+		stickyGrants: make(map[string]int),
+		queuedSince:  make(map[chan HandlerResp]time.Time),
+		now:          time.Now,
 	}
 }
 
@@ -124,6 +130,14 @@ func (s *FIFO) OnRequest(req HandlerReq) {
 
 	// (3) Fast path: ready, nothing to evict, and nobody is evicting us.
 	if state == process.StateReady && len(evict) == 0 && !collidesWith(req.Model, evict, s.active) {
+		if s.shouldYieldFastPath(req.Model) {
+			s.logger.Debugf("%s: yielding fast-path for model %s to prevent starving queued models", s.name, req.Model)
+			s.enqueue(req)
+			return
+		}
+		if s.hasQueuedOtherModel(req.Model) {
+			s.stickyGrants[req.Model]++
+		}
 		s.logger.Debugf("%s: fast-path serving model %s (already ready)", s.name, req.Model)
 		s.grantHandler(req, req.Model)
 		return
@@ -157,11 +171,14 @@ func (s *FIFO) OnCancel(req HandlerReq) {
 	removed := false
 
 	// Prune from the queue.
+	removedFromQueue := false
 	if len(s.queued) > 0 {
 		kept := s.queued[:0]
 		for _, q := range s.queued {
 			if q.Respond == req.Respond {
 				removed = true
+				removedFromQueue = true
+				delete(s.queuedSince, q.Respond)
 				s.release(q.Model)
 				continue
 			}
@@ -186,7 +203,12 @@ func (s *FIFO) OnCancel(req HandlerReq) {
 
 	if removed {
 		s.logger.Debugf("%s: cancelled request for model %s pruned from scheduler", s.name, req.Model)
-		broadcastQueuePositions(s.queued)
+		if removedFromQueue && len(s.queued) > 0 {
+			// A cancelled waiter may have been the only reason a loaded model yielded fast-path.
+			s.drainQueue()
+		} else {
+			broadcastQueuePositions(s.queued)
+		}
 	}
 }
 
@@ -221,6 +243,7 @@ func (s *FIFO) OnServeDone(ev ServeDoneEvent) {
 	s.release(ev.ModelID)
 	if s.inFlight[ev.ModelID] <= 0 {
 		delete(s.inFlight, ev.ModelID)
+		delete(s.stickyGrants, ev.ModelID)
 		s.drainQueue()
 	}
 }
@@ -256,6 +279,7 @@ func (s *FIFO) OnUnload(targets []string, timeout time.Duration) {
 		kept := s.queued[:0]
 		for _, w := range s.queued {
 			if targetSet[w.Model] {
+				delete(s.queuedSince, w.Respond)
 				s.grantError(w, unloadErr)
 				continue
 			}
@@ -311,6 +335,7 @@ func (s *FIFO) OnShutdown(err error) {
 		}
 	}
 	for _, w := range s.queued {
+		delete(s.queuedSince, w.Respond)
 		s.grantError(w, err)
 	}
 }
@@ -417,11 +442,55 @@ func (s *FIFO) startSwap(initial HandlerReq, evict, running []string) {
 	sw.cancel = s.effects.StartSwap(initial.Model, sw.generation, evict)
 }
 
+// hasQueuedOtherModel reports whether any queued request is waiting for a
+// different model than modelID.
+func (s *FIFO) hasQueuedOtherModel(modelID string) bool {
+	for _, q := range s.queued {
+		if q.Model != modelID {
+			return true
+		}
+	}
+	return false
+}
+
+// shouldYieldFastPath returns true when modelID has hit its anti-starvation
+// cap (maxStickyRequests or maxWaitSeconds) while another model is waiting in
+// the queue.
+func (s *FIFO) shouldYieldFastPath(modelID string) bool {
+	if len(s.queued) == 0 || (s.cfg.MaxStickyRequests <= 0 && s.cfg.MaxWaitSeconds <= 0) {
+		return false
+	}
+	var oldestOther time.Time
+	hasOther := false
+	for _, q := range s.queued {
+		if q.Model == modelID {
+			continue
+		}
+		hasOther = true
+		if t, ok := s.queuedSince[q.Respond]; ok && (oldestOther.IsZero() || t.Before(oldestOther)) {
+			oldestOther = t
+		}
+	}
+	if !hasOther {
+		return false
+	}
+	if s.cfg.MaxStickyRequests > 0 && s.stickyGrants[modelID] >= s.cfg.MaxStickyRequests {
+		return true
+	}
+	if s.cfg.MaxWaitSeconds > 0 && !oldestOther.IsZero() && s.now().Sub(oldestOther) >= time.Duration(s.cfg.MaxWaitSeconds)*time.Second {
+		return true
+	}
+	return false
+}
+
 // enqueue inserts req into the queue in priority order: it goes just before the
 // first queued item whose priority is strictly lower, so higher-priority models
 // are serviced first while equal-priority requests keep their arrival (FIFO)
 // order. Priorities come from the FifoConfig; unlisted models default to 0.
 func (s *FIFO) enqueue(req HandlerReq) {
+	if _, exists := s.queuedSince[req.Respond]; !exists {
+		s.queuedSince[req.Respond] = s.now()
+	}
 	p := s.cfg.Priority[req.Model]
 	i := len(s.queued)
 	for j, q := range s.queued {
@@ -449,11 +518,13 @@ func (s *FIFO) drainQueue() {
 	for _, req := range pending {
 		state, ok := s.effects.ModelState(req.Model)
 		if !ok {
+			delete(s.queuedSince, req.Respond)
 			s.grantError(req, ErrModelNotFound)
 			continue
 		}
 		if sw, ok := s.active[req.Model]; ok {
 			s.logger.Debugf("%s: queued request for model %s now joining in-flight swap", s.name, req.Model)
+			delete(s.queuedSince, req.Respond)
 			sw.waiters = append(sw.waiters, req)
 			continue
 		}
@@ -461,6 +532,7 @@ func (s *FIFO) drainQueue() {
 		evict := s.planner.EvictionFor(req.Model, running, s.inFlight)
 		if state == process.StateReady && len(evict) == 0 && !collidesWith(req.Model, evict, s.active) {
 			s.logger.Debugf("%s: queued request for model %s now served fast-path", s.name, req.Model)
+			delete(s.queuedSince, req.Respond)
 			s.grantHandler(req, req.Model)
 			continue
 		}
@@ -473,9 +545,13 @@ func (s *FIFO) drainQueue() {
 			continue
 		}
 		s.logger.Debugf("%s: queued request for model %s now starting swap, evicting %v", s.name, req.Model, evict)
+		delete(s.queuedSince, req.Respond)
 		s.startSwap(req, evict, running)
 	}
 	s.queued = remaining
+	if len(s.queued) == 0 {
+		clear(s.stickyGrants)
+	}
 	broadcastQueuePositions(s.queued)
 }
 
