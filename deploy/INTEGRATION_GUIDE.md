@@ -60,7 +60,7 @@ Respuesta:
 También soportado: `/v1/completions`, `/v1/embeddings`, `/v1/responses`.
 
 - **Selección de modelo**: siempre en el campo `"model"` del JSON (ej. `"qwen4"`, `"qwen4-35b-a3b"`, o el ID del modelo B cuando se configure).
-- **Header recomendado de trazabilidad**: `X-Session-ID: <nombre-del-proyecto>` (aparece en la pestaña *Activity* de `/ui`).
+- **Header OBLIGATORIO de origen**: `X-Session-ID: <nombre-del-proyecto>` (ej. `cdrama-study`, `pc-flip-studio`, `manga-es-overlay`). **No es opcional**: `pool-proxy` rechaza con **HTTP `400 Bad Request`** cualquier request de inferencia sin `X-Session-ID` para garantizar trazabilidad de orígenes en la cola y en `/pool/ui/`.
 - **Header de respuesta del pool**: `X-Pool-Worker` indica qué PC atendió el pedido (`qwen-worker` o `local-pc`).
 - **Visión / Multimodal**: enviar `content` como array con `{ "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,..." } }` y `{ "type": "text", "text": "..." }`. Límite de body en `pool-proxy`: **64 MiB**.
 - **JSON estricto**: usar `response_format: { "type": "json_schema", "json_schema": { "name": "...", "strict": true, "schema": { ... } } }`.
@@ -73,6 +73,7 @@ También soportado: `/v1/completions`, `/v1/embeddings`, `/v1/responses`.
 | Regla | Recomendación concreta | Motivo |
 | :--- | :--- | :--- |
 | **Configuración** | Leer `LLM_BASE_URL` (default `http://127.0.0.1:8080`) y `LLM_MODEL` (default `qwen4`) | Evita URLs/modelos hardcodeados y permite cambiar de modelo sin tocar código. |
+| **Header `X-Session-ID`** | **Obligatorio** en toda llamada de inferencia (`<nombre-proyecto>`) | Sin este header el gateway devuelve `400 Bad Request` (`missing required header: X-Session-ID`). |
 | **Timeout health check** | `3–5 s` contra `GET /v1/models` | Falla rápido si el gateway no está levantado. |
 | **Timeout inferencia** | **≥ 120 s** (recomendado `180 s` en batches/visión) | Un arranque en frío o swap de modelo tarda ~15–40 s antes del primer token. |
 | **Cancelación** | Propagar `AbortSignal` / `context` / timeout del cliente | Si el cliente corta la conexión, el gateway saca el pedido de la cola y no desperdicia GPU. |
@@ -88,6 +89,7 @@ También soportado: `/v1/completions`, `/v1/embeddings`, `/v1/responses`.
 | `ECONNREFUSED` / fallo de red | El gateway no está corriendo en `:8080` | Indicar al usuario ejecutar `start-qwen-pool.ps1` (o `qwen-tunnel.ps1`). |
 | `503 Service Unavailable` | Todos los workers están caídos o pausados | Mostrar aviso claro; revisar `GET /pool/status` o reactivar con `/resume`. |
 | `429 Too Many Requests` | Se superó `concurrencyLimit` (50) | Aplicar backoff exponencial corto y reintentar. |
+| `400 Bad Request` (`missing required header: X-Session-ID`) | El cliente omitió el header obligatorio `X-Session-ID` | Agregar `X-Session-ID: <nombre-proyecto>` en todos los requests de inferencia. |
 | `400` / `404` | `"model"` no existe en ningún worker sano | Consultar `GET /v1/models` y validar el nombre/alias configurado. |
 | Timeout en cliente | Cold-start + inferencia larga o cola saturada | Verificar timeout ≥ 120s y no exceder 2 requests concurrentes por batch. |
 
@@ -209,7 +211,7 @@ Usá esta lista (o pegásela a un agente junto con este archivo) al adaptar cual
 - [ ] **URL y modelo configurables**: apuntar por defecto a `http://127.0.0.1:8080` y `model: "qwen4"` (o el modelo específico que use el flujo).
 - [ ] **Eliminar arranque local de `llama-server`**: borrar o desactivar scripts del proyecto que intenten spawnear `llama-server.exe` directamente.
 - [ ] **Health check en `/v1/models`**: verificar conectividad con timeout corto (`3–5s`) antes de correr batches.
-- [ ] **Header `X-Session-ID`**: enviar el nombre del proyecto en cada request.
+- [ ] **Header `X-Session-ID` (obligatorio)**: enviar el nombre del proyecto en cada request de inferencia (sin este header el pool responde `400`).
 - [ ] **Timeouts y cancelación**: usar `>= 120s` en inferencia y propagar cancelación del usuario/proceso.
 - [ ] **Sanitización de salida**: limpiar `<think>...</think>` y fences ` ```json ` si el proyecto parsea JSON.
 - [ ] **Concurrencia controlada**: limitar batches a 1–2 workers concurrentes para aprovechar las 2 PCs sin disparar timeouts.

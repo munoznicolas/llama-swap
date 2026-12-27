@@ -71,7 +71,13 @@ func newMockWorker(models []string, initialLoaded string, onReq func(model strin
 func postChat(t *testing.T, baseURL, model string) (int, string) {
 	t.Helper()
 	payload, _ := json.Marshal(map[string]any{"model": model})
-	resp, err := http.Post(baseURL+"/v1/chat/completions", "application/json", bytes.NewReader(payload))
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/v1/chat/completions", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("NewRequest failed: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Session-ID", "test-client")
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("POST failed: %v", err)
 	}
@@ -387,4 +393,37 @@ func TestPool_StatusReportsOriginsQueueAndUI(t *testing.T) {
 		t.Fatalf("GET /pool/ui/ failed: err=%v status=%v", err, uiResp)
 	}
 	uiResp.Body.Close()
+}
+
+func TestPool_RejectsMissingSessionID(t *testing.T) {
+	w1 := newMockWorker([]string{"qwen4"}, "qwen4", nil)
+	defer w1.server.Close()
+
+	pool, err := NewPool(Config{
+		Workers: []WorkerConfig{{Name: "qwen-worker", URL: w1.server.URL}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.ProbeAll(context.Background())
+	ts := httptest.NewServer(pool)
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json", bytes.NewReader([]byte(`{"model":"qwen4"}`)))
+	if err != nil {
+		t.Fatalf("POST failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("got status %d want 400", resp.StatusCode)
+	}
+	var errBody struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&errBody)
+	if errBody.Error.Message != "missing required header: X-Session-ID" {
+		t.Fatalf("unexpected error message: %q", errBody.Error.Message)
+	}
 }

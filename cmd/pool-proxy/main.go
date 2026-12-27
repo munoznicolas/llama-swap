@@ -235,13 +235,7 @@ func (p *Pool) probeWorker(ctx context.Context, w *worker) {
 }
 
 func extractOrigin(r *http.Request) string {
-	if s := strings.TrimSpace(r.Header.Get("X-Session-ID")); s != "" {
-		return s
-	}
-	if s := strings.TrimSpace(r.Header.Get("X-Origin-App")); s != "" {
-		return s
-	}
-	return "direct"
+	return strings.TrimSpace(r.Header.Get("X-Session-ID"))
 }
 
 func (p *Pool) acquire(ctx context.Context, model, origin string) (*worker, error) {
@@ -698,11 +692,18 @@ func (p *Pool) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	origin := extractOrigin(r)
+	if origin == "" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"message":"missing required header: X-Session-ID","type":"invalid_request_error"}}`))
+		return
+	}
+
 	model := ""
 	if r.Method == http.MethodPost && len(body) > 0 {
 		model = strings.TrimSpace(gjson.GetBytes(body, "model").String())
 	}
-	origin := extractOrigin(r)
 
 	var lastErr error
 	for attempt := 0; attempt < len(p.workers); attempt++ {
