@@ -49,6 +49,7 @@ if (Test-PortReady 8082) {
 }
 
 Write-Host "=== [3/3] Iniciando pool-proxy en http://127.0.0.1:8080 ===" -ForegroundColor Cyan
-Write-Host "  Estado del pool: http://127.0.0.1:8080/pool/status" -ForegroundColor Green
+Write-Host "  UI de topologia: http://127.0.0.1:8080/pool/ui/" -ForegroundColor Green
+Write-Host "  Estado JSON:     http://127.0.0.1:8080/pool/status" -ForegroundColor DarkGray
 Write-Host "  Pausar tu PC:    Invoke-RestMethod -Method Post http://127.0.0.1:8080/pool/workers/local-pc/pause" -ForegroundColor DarkGray
 & $PoolProxyExe --config $PoolConfig

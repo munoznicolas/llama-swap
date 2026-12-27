@@ -313,3 +313,78 @@ func TestPool_AntiStarvationSingleWorker(t *testing.T) {
 		t.Fatalf("expected B third after MaxStickyRequests=2, got A3=%d", len(qA3.assign))
 	}
 }
+
+func TestPool_StatusReportsOriginsQueueAndUI(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	w1 := newMockWorker([]string{"qwen4"}, "qwen4", func(string) {
+		select {
+		case started <- struct{}{}:
+			<-release
+		default:
+		}
+	})
+	defer w1.server.Close()
+
+	pool, err := NewPool(Config{
+		Workers: []WorkerConfig{{Name: "qwen-worker", URL: w1.server.URL}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.ProbeAll(context.Background())
+	ts := httptest.NewServer(pool)
+	defer ts.Close()
+
+	sendWithOrigin := func(origin, model string) {
+		payload, _ := json.Marshal(map[string]any{"model": model})
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/chat/completions", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Session-ID", origin)
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); sendWithOrigin("cdrama-study", "qwen4") }()
+	<-started
+	go func() { defer wg.Done(); sendWithOrigin("manga-es-overlay", "qwen4") }()
+	time.Sleep(40 * time.Millisecond)
+
+	resp, err := http.Get(ts.URL + "/pool/status")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("GET /pool/status failed: err=%v resp=%v", err, resp)
+	}
+	var status struct {
+		Workers []struct {
+			Name         string `json:"name"`
+			ActiveOrigin string `json:"active_origin"`
+			ActiveModel  string `json:"active_model"`
+		} `json:"workers"`
+		Queue []struct {
+			Model  string `json:"model"`
+			Origin string `json:"origin"`
+		} `json:"queue"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&status)
+	resp.Body.Close()
+
+	close(release)
+	wg.Wait()
+
+	if len(status.Workers) != 1 || status.Workers[0].ActiveOrigin != "cdrama-study" {
+		t.Fatalf("expected active_origin=cdrama-study, got %+v", status.Workers)
+	}
+	if len(status.Queue) != 1 || status.Queue[0].Origin != "manga-es-overlay" {
+		t.Fatalf("expected queued origin=manga-es-overlay, got %+v", status.Queue)
+	}
+
+	uiResp, err := http.Get(ts.URL + "/pool/ui/")
+	if err != nil || uiResp.StatusCode != 200 {
+		t.Fatalf("GET /pool/ui/ failed: err=%v status=%v", err, uiResp)
+	}
+	uiResp.Body.Close()
+}

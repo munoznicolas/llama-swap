@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,7 @@ const (
 	defaultListen        = "127.0.0.1:8080"
 	maxRequestBodyBytes  = 64 << 20 // 64 MiB for multimodal base64 images
 	defaultProbeInterval = 5 * time.Second
+	recentOriginTTL      = 30 * time.Minute
 )
 
 type Config struct {
@@ -47,8 +49,12 @@ type worker struct {
 	paused       bool
 	busy         bool
 	loadedModel  string
+	activeModel  string
+	activeOrigin string
+	activeSince  time.Time
 	stickyGrants int
 	models       map[string]bool
+	modelIDs     []string
 	modelItems   []json.RawMessage
 }
 
@@ -60,18 +66,24 @@ func (w *worker) supports(model string) bool {
 }
 
 type queuedReq struct {
+	id         uint64
 	model      string
+	origin     string
 	enqueuedAt time.Time
 	ctx        context.Context
 	assign     chan *worker
 }
 
 type Pool struct {
-	cfg     Config
-	workers []*worker
-	mu      sync.Mutex
-	queue   []*queuedReq
-	now     func() time.Time
+	cfg           Config
+	workers       []*worker
+	mu            sync.Mutex
+	queue         []*queuedReq
+	nextReqID     uint64
+	recentOrigins map[string]time.Time
+	subs          map[chan struct{}]struct{}
+	now           func() time.Time
+	ui            http.Handler
 }
 
 func NewPool(cfg Config) (*Pool, error) {
@@ -93,10 +105,10 @@ func NewPool(cfg Config) (*Pool, error) {
 				Timeout:   5 * time.Second,
 				KeepAlive: 30 * time.Second,
 			}).DialContext,
-			MaxIdleConns:        16,
-			IdleConnTimeout:     90 * time.Second,
-			ForceAttemptHTTP2:   false,
-			DisableCompression:  false,
+			MaxIdleConns:          16,
+			IdleConnTimeout:       90 * time.Second,
+			ForceAttemptHTTP2:     false,
+			DisableCompression:    false,
 			ExpectContinueTimeout: 1 * time.Second,
 		}
 		workers = append(workers, &worker{
@@ -108,10 +120,34 @@ func NewPool(cfg Config) (*Pool, error) {
 	}
 
 	return &Pool{
-		cfg:     cfg,
-		workers: workers,
-		now:     time.Now,
+		cfg:           cfg,
+		workers:       workers,
+		recentOrigins: make(map[string]time.Time),
+		subs:          make(map[chan struct{}]struct{}),
+		now:           time.Now,
+		ui:            uiHandler(),
 	}, nil
+}
+
+func (p *Pool) notifyLocked() {
+	for ch := range p.subs {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (p *Pool) subscribe() (chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	p.mu.Lock()
+	p.subs[ch] = struct{}{}
+	p.mu.Unlock()
+	return ch, func() {
+		p.mu.Lock()
+		delete(p.subs, ch)
+		p.mu.Unlock()
+	}
 }
 
 // ProbeAll refreshes health, available models, and currently loaded model for every worker.
@@ -128,6 +164,7 @@ func (p *Pool) ProbeAll(ctx context.Context) {
 
 	p.mu.Lock()
 	p.dispatchLocked()
+	p.notifyLocked()
 	p.mu.Unlock()
 }
 
@@ -167,11 +204,13 @@ func (p *Pool) probeWorker(ctx context.Context, w *worker) {
 	}
 
 	models := make(map[string]bool, len(parsed.Data))
+	modelIDs := make([]string, 0, len(parsed.Data))
 	loaded := ""
 	for _, raw := range parsed.Data {
 		id := gjson.GetBytes(raw, "id").String()
 		if id != "" {
 			models[id] = true
+			modelIDs = append(modelIDs, id)
 		}
 		for _, alias := range gjson.GetBytes(raw, "meta.llamaswap.aliases").Array() {
 			if a := alias.String(); a != "" {
@@ -187,6 +226,7 @@ func (p *Pool) probeWorker(ctx context.Context, w *worker) {
 	p.mu.Lock()
 	w.healthy = true
 	w.models = models
+	w.modelIDs = modelIDs
 	w.modelItems = parsed.Data
 	if !w.busy {
 		w.loadedModel = loaded
@@ -194,21 +234,38 @@ func (p *Pool) probeWorker(ctx context.Context, w *worker) {
 	p.mu.Unlock()
 }
 
-func (p *Pool) acquire(ctx context.Context, model string) (*worker, error) {
-	qr := &queuedReq{
-		model:      model,
-		enqueuedAt: p.now(),
-		ctx:        ctx,
-		assign:     make(chan *worker, 1),
+func extractOrigin(r *http.Request) string {
+	if s := strings.TrimSpace(r.Header.Get("X-Session-ID")); s != "" {
+		return s
 	}
+	if s := strings.TrimSpace(r.Header.Get("X-Origin-App")); s != "" {
+		return s
+	}
+	return "direct"
+}
 
+func (p *Pool) acquire(ctx context.Context, model, origin string) (*worker, error) {
 	p.mu.Lock()
 	if !p.hasEligibleWorkerLocked(model) {
 		p.mu.Unlock()
 		return nil, errors.New("no healthy unpaused worker available for model")
 	}
+	p.nextReqID++
+	now := p.now()
+	if origin != "" {
+		p.recentOrigins[origin] = now
+	}
+	qr := &queuedReq{
+		id:         p.nextReqID,
+		model:      model,
+		origin:     origin,
+		enqueuedAt: now,
+		ctx:        ctx,
+		assign:     make(chan *worker, 1),
+	}
 	p.queue = append(p.queue, qr)
 	p.dispatchLocked()
+	p.notifyLocked()
 	p.mu.Unlock()
 
 	select {
@@ -217,13 +274,16 @@ func (p *Pool) acquire(ctx context.Context, model string) (*worker, error) {
 	case <-ctx.Done():
 		p.mu.Lock()
 		p.removeQueuedLocked(qr)
-		// If a worker was already assigned concurrently, release it back.
 		select {
 		case w := <-qr.assign:
 			w.busy = false
+			w.activeModel = ""
+			w.activeOrigin = ""
+			w.activeSince = time.Time{}
 			p.dispatchLocked()
 		default:
 		}
+		p.notifyLocked()
 		p.mu.Unlock()
 		return nil, ctx.Err()
 	}
@@ -232,10 +292,14 @@ func (p *Pool) acquire(ctx context.Context, model string) (*worker, error) {
 func (p *Pool) release(w *worker, failed bool) {
 	p.mu.Lock()
 	w.busy = false
+	w.activeModel = ""
+	w.activeOrigin = ""
+	w.activeSince = time.Time{}
 	if failed {
 		w.healthy = false
 	}
 	p.dispatchLocked()
+	p.notifyLocked()
 	p.mu.Unlock()
 }
 
@@ -306,6 +370,18 @@ func (p *Pool) popMatchingLocked(pred func(*queuedReq) bool) *queuedReq {
 	return nil
 }
 
+func (p *Pool) assignLocked(w *worker, q *queuedReq, resetSticky bool) {
+	w.loadedModel = q.model
+	w.activeModel = q.model
+	w.activeOrigin = q.origin
+	w.activeSince = p.now()
+	if resetSticky {
+		w.stickyGrants = 0
+	}
+	w.busy = true
+	q.assign <- w
+}
+
 // dispatchLocked matches idle workers to queued requests in 3 passes:
 //  1. Zero-swap affinity: idle worker already has the requested model loaded.
 //  2. Cold worker: idle worker has no model loaded (loads distinct models in parallel).
@@ -331,8 +407,7 @@ func (p *Pool) dispatchLocked() {
 			if hasOther {
 				w.stickyGrants++
 			}
-			w.busy = true
-			q.assign <- w
+			p.assignLocked(w, q, false)
 			dispatched = true
 			break
 		}
@@ -349,10 +424,7 @@ func (p *Pool) dispatchLocked() {
 			if q == nil {
 				continue
 			}
-			w.loadedModel = q.model
-			w.stickyGrants = 0
-			w.busy = true
-			q.assign <- w
+			p.assignLocked(w, q, true)
 			dispatched = true
 			break
 		}
@@ -369,10 +441,7 @@ func (p *Pool) dispatchLocked() {
 			if q == nil {
 				continue
 			}
-			w.loadedModel = q.model
-			w.stickyGrants = 0
-			w.busy = true
-			q.assign <- w
+			p.assignLocked(w, q, true)
 			dispatched = true
 			break
 		}
@@ -399,11 +468,20 @@ func (p *Pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch {
+	case r.Method == http.MethodGet && (r.URL.Path == "/" || r.URL.Path == "/pool/ui"):
+		http.Redirect(w, r, "/pool/ui/", http.StatusFound)
+		return
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/pool/ui/"):
+		p.ui.ServeHTTP(w, r)
+		return
 	case r.Method == http.MethodGet && r.URL.Path == "/v1/models":
 		p.handleModels(w)
 		return
 	case r.Method == http.MethodGet && r.URL.Path == "/pool/status":
 		p.handleStatus(w)
+		return
+	case r.Method == http.MethodGet && r.URL.Path == "/pool/events":
+		p.handleEvents(w, r)
 		return
 	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/pool/workers/"):
 		p.handleWorkerControl(w, r)
@@ -439,39 +517,142 @@ func (p *Pool) handleModels(w http.ResponseWriter) {
 	})
 }
 
-func (p *Pool) handleStatus(w http.ResponseWriter) {
-	p.mu.Lock()
+func (p *Pool) statusSnapshotLocked() map[string]any {
+	now := p.now()
 	type workerStatus struct {
-		Name        string `json:"name"`
-		URL         string `json:"url"`
-		Healthy     bool   `json:"healthy"`
-		Paused      bool   `json:"paused"`
-		Busy        bool   `json:"busy"`
-		LoadedModel string `json:"loaded_model"`
+		Name            string   `json:"name"`
+		URL             string   `json:"url"`
+		Healthy         bool     `json:"healthy"`
+		Paused          bool     `json:"paused"`
+		Busy            bool     `json:"busy"`
+		LoadedModel     string   `json:"loaded_model"`
+		AvailableModels []string `json:"available_models"`
+		ActiveModel     string   `json:"active_model"`
+		ActiveOrigin    string   `json:"active_origin"`
+		ActiveSeconds   int      `json:"active_seconds"`
 	}
+	type queueItem struct {
+		ID          uint64 `json:"id"`
+		Model       string `json:"model"`
+		Origin      string `json:"origin"`
+		WaitSeconds int    `json:"wait_seconds"`
+	}
+
 	ws := make([]workerStatus, 0, len(p.workers))
 	for _, wk := range p.workers {
+		activeSec := 0
+		if wk.busy && !wk.activeSince.IsZero() {
+			activeSec = max(0, int(now.Sub(wk.activeSince).Seconds()))
+		}
+		avail := wk.modelIDs
+		if avail == nil {
+			avail = []string{}
+		}
 		ws = append(ws, workerStatus{
-			Name:        wk.name,
-			URL:         wk.baseURL.String(),
-			Healthy:     wk.healthy,
-			Paused:      wk.paused,
-			Busy:        wk.busy,
-			LoadedModel: wk.loadedModel,
+			Name:            wk.name,
+			URL:             wk.baseURL.String(),
+			Healthy:         wk.healthy,
+			Paused:          wk.paused,
+			Busy:            wk.busy,
+			LoadedModel:     wk.loadedModel,
+			AvailableModels: avail,
+			ActiveModel:     wk.activeModel,
+			ActiveOrigin:    wk.activeOrigin,
+			ActiveSeconds:   activeSec,
 		})
 	}
-	queued := make([]string, 0, len(p.queue))
+
+	queuedModels := make([]string, 0, len(p.queue))
+	queueItems := make([]queueItem, 0, len(p.queue))
 	for _, q := range p.queue {
-		queued = append(queued, q.model)
+		queuedModels = append(queuedModels, q.model)
+		queueItems = append(queueItems, queueItem{
+			ID:          q.id,
+			Model:       q.model,
+			Origin:      q.origin,
+			WaitSeconds: max(0, int(now.Sub(q.enqueuedAt).Seconds())),
+		})
 	}
+
+	origins := make([]string, 0, len(p.recentOrigins))
+	for name, seenAt := range p.recentOrigins {
+		if now.Sub(seenAt) > recentOriginTTL {
+			delete(p.recentOrigins, name)
+			continue
+		}
+		origins = append(origins, name)
+	}
+	sort.Strings(origins)
+
+	return map[string]any{
+		"workers":             ws,
+		"queue_length":        len(queueItems),
+		"queued_models":       queuedModels,
+		"queue":               queueItems,
+		"recent_origins":      origins,
+		"max_sticky_requests": p.cfg.MaxStickyRequests,
+		"max_wait_seconds":    p.cfg.MaxWaitSeconds,
+	}
+}
+
+func (p *Pool) handleStatus(w http.ResponseWriter) {
+	p.mu.Lock()
+	snap := p.statusSnapshotLocked()
 	p.mu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"workers":       ws,
-		"queue_length":  len(queued),
-		"queued_models": queued,
-	})
+	_ = json.NewEncoder(w).Encode(snap)
+}
+
+func (p *Pool) handleEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	ch, unsub := p.subscribe()
+	defer unsub()
+
+	writeEvent := func() bool {
+		p.mu.Lock()
+		payload, err := json.Marshal(p.statusSnapshotLocked())
+		p.mu.Unlock()
+		if err != nil {
+			return false
+		}
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+
+	if !writeEvent() {
+		return
+	}
+
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ch:
+			if !writeEvent() {
+				return
+			}
+		case <-ticker.C:
+			if !writeEvent() {
+				return
+			}
+		}
+	}
 }
 
 func (p *Pool) handleWorkerControl(w http.ResponseWriter, r *http.Request) {
@@ -500,6 +681,7 @@ func (p *Pool) handleWorkerControl(w http.ResponseWriter, r *http.Request) {
 	if !target.paused {
 		p.dispatchLocked()
 	}
+	p.notifyLocked()
 	p.mu.Unlock()
 
 	p.handleStatus(w)
@@ -520,10 +702,11 @@ func (p *Pool) handleProxy(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost && len(body) > 0 {
 		model = strings.TrimSpace(gjson.GetBytes(body, "model").String())
 	}
+	origin := extractOrigin(r)
 
 	var lastErr error
 	for attempt := 0; attempt < len(p.workers); attempt++ {
-		wk, err := p.acquire(r.Context(), model)
+		wk, err := p.acquire(r.Context(), model, origin)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return
@@ -562,7 +745,6 @@ func (p *Pool) handleProxy(w http.ResponseWriter, r *http.Request) {
 		}
 
 		for k, vals := range resp.Header {
-			// Avoid duplicate CORS headers when pool-proxy already set them.
 			if strings.HasPrefix(strings.ToLower(k), "access-control-") {
 				continue
 			}
@@ -633,7 +815,7 @@ func main() {
 		}
 	}()
 
-	log.Printf("pool-proxy listening on http://%s (%d workers)", pool.cfg.Listen, len(pool.workers))
+	log.Printf("pool-proxy listening on http://%s (%d workers) — UI: http://%s/pool/ui/", pool.cfg.Listen, len(pool.workers), pool.cfg.Listen)
 	if err := http.ListenAndServe(pool.cfg.Listen, pool); err != nil {
 		log.Fatalf("pool-proxy: %v", err)
 	}
