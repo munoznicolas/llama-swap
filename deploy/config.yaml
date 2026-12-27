@@ -1,0 +1,23 @@
+healthCheckTimeout: 120
+logLevel: info
+logToStdout: "proxy,http"
+
+models:
+  qwen4:
+    proxy: "http://127.0.0.1:${PORT}"
+    cmd: |
+      C:\tools\llama.cpp\llama-server.exe
+      --host 127.0.0.1
+      --port ${PORT}
+      -m C:\models\qwen4\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+      --mmproj C:\models\qwen4\mmproj-BF16.gguf
+      -cmoe --moe-cache-fit
+      -ctk q8_0 -ctv q8_0
+      -c 24576
+      -np 1
+      -fa on
+      --image-min-tokens 1024
+    aliases:
+      - "qwen4-vision"
+      - "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+    ttl: 300
