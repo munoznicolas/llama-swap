@@ -13,9 +13,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/tidwall/gjson"
@@ -37,8 +39,10 @@ type Config struct {
 }
 
 type WorkerConfig struct {
-	Name string `yaml:"name"`
-	URL  string `yaml:"url"`
+	Name                string   `yaml:"name"`
+	URL                 string   `yaml:"url"`
+	Cmd                 []string `yaml:"cmd"`
+	RestartDelaySeconds int      `yaml:"restartDelaySeconds"`
 }
 
 type worker struct {
@@ -800,8 +804,34 @@ func main() {
 		log.Fatalf("pool-proxy: %v", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	job, err := newProcessJob()
+	if err != nil {
+		log.Printf("pool-proxy: warning: could not create process job: %v", err)
+	}
+	defer job.close()
+
+	supWG := StartSupervisedWorkers(ctx, cfg.Workers, job)
+
+	// Give supervised children a brief head start before the first health probe.
+	hasSupervised := false
+	for _, wc := range cfg.Workers {
+		if len(wc.Cmd) > 0 {
+			hasSupervised = true
+			break
+		}
+	}
+	if hasSupervised {
+		select {
+		case <-time.After(1500 * time.Millisecond):
+		case <-ctx.Done():
+			supWG.Wait()
+			return
+		}
+	}
+
 	pool.ProbeAll(ctx)
 	go func() {
 		ticker := time.NewTicker(defaultProbeInterval)
@@ -816,8 +846,20 @@ func main() {
 		}
 	}()
 
+	srv := &http.Server{
+		Addr:    pool.cfg.Listen,
+		Handler: pool,
+	}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+
 	log.Printf("pool-proxy listening on http://%s (%d workers) — UI: http://%s/pool/ui/", pool.cfg.Listen, len(pool.workers), pool.cfg.Listen)
-	if err := http.ListenAndServe(pool.cfg.Listen, pool); err != nil {
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("pool-proxy: %v", err)
 	}
+	supWG.Wait()
 }

@@ -3,10 +3,32 @@ maxStickyRequests: 5
 maxWaitSeconds: 120
 
 # Orden de prioridad cuando ambos workers estan libres:
-# 1. qwen-worker (64 GB RAM + RTX 3060 Ti, via tunel SSH en :8082)
-# 2. local-pc    (32 GB RAM + RTX 3070, llama-swap local en :8081)
+# 1. qwen-worker (64 GB RAM + RTX 3060 Ti, via tunel SSH supervisado en :8082)
+# 2. local-pc    (32 GB RAM + RTX 3070, llama-swap local supervisado en :8081)
 workers:
   - name: qwen-worker
     url: "http://127.0.0.1:8082"
+    cmd:
+      - "ssh"
+      - "-N"
+      - "-o"
+      - "BatchMode=yes"
+      - "-o"
+      - "ServerAliveInterval=30"
+      - "-o"
+      - "ServerAliveCountMax=3"
+      - "-o"
+      - "ExitOnForwardFailure=yes"
+      - "-L"
+      - "127.0.0.1:8082:127.0.0.1:8080"
+      - "qwen-worker"
+    restartDelaySeconds: 5
   - name: local-pc
     url: "http://127.0.0.1:8081"
+    cmd:
+      - "C:\\Users\\munoz\\.gemini\\antigravity\\scratch\\llama-swap\\build\\llama-swap.exe"
+      - "--config"
+      - "C:\\Users\\munoz\\.gemini\\antigravity\\scratch\\llama-swap\\deploy\\config.local.yaml"
+      - "--listen"
+      - "127.0.0.1:8081"
+    restartDelaySeconds: 3
