@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Handle, Position, type NodeProps } from '@xyflow/react';
 
 export interface WorkerInfo {
@@ -48,14 +49,48 @@ export function OriginNode({ data }: NodeProps) {
 }
 
 export function QueueNode({ data }: NodeProps) {
-  const { queueLength, maxSticky, maxWait } = data as {
+  const { queueLength, maxSticky, maxWait, onSaveSettings } = data as {
     queueLength: number;
     maxSticky: number;
     maxWait: number;
+    onSaveSettings: (maxSticky: number, maxWait: number) => Promise<void>;
+  };
+
+  const [editing, setEditing] = useState(false);
+  const [stickyDraft, setStickyDraft] = useState(String(maxSticky));
+  const [waitDraft, setWaitDraft] = useState(String(maxWait));
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  const openEditor = () => {
+    setStickyDraft(String(maxSticky));
+    setWaitDraft(String(maxWait));
+    setErr(null);
+    setEditing(true);
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const s = Number.parseInt(stickyDraft, 10);
+    const w = Number.parseInt(waitDraft, 10);
+    if (!Number.isFinite(s) || s < 0 || !Number.isFinite(w) || w < 0) {
+      setErr('Usa enteros ≥ 0 (0 desactiva)');
+      return;
+    }
+    setSaving(true);
+    setErr(null);
+    try {
+      await onSaveSettings(s, w);
+      setEditing(false);
+    } catch {
+      setErr('No se pudo guardar');
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
-    <div className={`node-card ${queueLength > 0 ? 'is-busy' : ''}`} style={{ minWidth: 205 }}>
+    <div className={`node-card ${queueLength > 0 ? 'is-busy' : ''}`} style={{ minWidth: 215 }}>
       <Handle type="target" position={Position.Left} />
       <div className="node-header">
         <span className="node-title">pool-proxy</span>
@@ -65,12 +100,60 @@ export function QueueNode({ data }: NodeProps) {
         <span>Queue</span>
         <span className="model-pill">{queueLength} pendientes</span>
       </div>
-      <div className="node-row">
-        <span>Anti-starvation</span>
-        <span className="mono">
-          {maxSticky} req · {maxWait}s
-        </span>
-      </div>
+      {!editing ? (
+        <div className="node-row">
+          <span>Anti-starvation</span>
+          <button
+            type="button"
+            className="inline-edit-btn nodrag mono"
+            title="Editar configuración anti-starvation"
+            onClick={openEditor}
+          >
+            {maxSticky} req · {maxWait}s
+          </button>
+        </div>
+      ) : (
+        <form className="node-settings-form nodrag" onSubmit={handleSave}>
+          <div className="node-row">
+            <label htmlFor="as-sticky">Sticky (req)</label>
+            <input
+              id="as-sticky"
+              type="number"
+              min={0}
+              step={1}
+              className="node-input mono"
+              value={stickyDraft}
+              onChange={(e) => setStickyDraft(e.target.value)}
+            />
+          </div>
+          <div className="node-row">
+            <label htmlFor="as-wait">Wait (s)</label>
+            <input
+              id="as-wait"
+              type="number"
+              min={0}
+              step={1}
+              className="node-input mono"
+              value={waitDraft}
+              onChange={(e) => setWaitDraft(e.target.value)}
+            />
+          </div>
+          {err && <div className="node-err">{err}</div>}
+          <div className="node-actions">
+            <button type="submit" className="node-btn node-btn-primary" disabled={saving}>
+              {saving ? 'Guardando…' : 'Guardar'}
+            </button>
+            <button
+              type="button"
+              className="node-btn"
+              disabled={saving}
+              onClick={() => setEditing(false)}
+            >
+              Cancelar
+            </button>
+          </div>
+        </form>
+      )}
       <Handle type="source" position={Position.Right} />
     </div>
   );

@@ -80,6 +80,7 @@ type queuedReq struct {
 
 type Pool struct {
 	cfg           Config
+	cfgPath       string
 	workers       []*worker
 	mu            sync.Mutex
 	queue         []*queuedReq
@@ -484,6 +485,9 @@ func (p *Pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/pool/workers/"):
 		p.handleWorkerControl(w, r)
 		return
+	case r.Method == http.MethodPost && r.URL.Path == "/pool/settings":
+		p.handleSettings(w, r)
+		return
 	}
 
 	p.handleProxy(w, r)
@@ -685,6 +689,91 @@ func (p *Pool) handleWorkerControl(w http.ResponseWriter, r *http.Request) {
 	p.handleStatus(w)
 }
 
+func (p *Pool) handleSettings(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		MaxStickyRequests *int `json:"max_sticky_requests"`
+		MaxWaitSeconds    *int `json:"max_wait_seconds"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON payload", http.StatusBadRequest)
+		return
+	}
+	if req.MaxStickyRequests == nil && req.MaxWaitSeconds == nil {
+		http.Error(w, "provide max_sticky_requests and/or max_wait_seconds", http.StatusBadRequest)
+		return
+	}
+	if (req.MaxStickyRequests != nil && *req.MaxStickyRequests < 0) ||
+		(req.MaxWaitSeconds != nil && *req.MaxWaitSeconds < 0) {
+		http.Error(w, "settings must be >= 0", http.StatusBadRequest)
+		return
+	}
+
+	p.mu.Lock()
+	if req.MaxStickyRequests != nil {
+		p.cfg.MaxStickyRequests = *req.MaxStickyRequests
+	}
+	if req.MaxWaitSeconds != nil {
+		p.cfg.MaxWaitSeconds = *req.MaxWaitSeconds
+	}
+	sticky, wait := p.cfg.MaxStickyRequests, p.cfg.MaxWaitSeconds
+	cfgPath := p.cfgPath
+	p.dispatchLocked()
+	p.notifyLocked()
+	p.mu.Unlock()
+
+	if cfgPath != "" {
+		if err := persistAntiStarvation(cfgPath, sticky, wait); err != nil {
+			log.Printf("pool-proxy: failed to persist settings to %s: %v", cfgPath, err)
+		}
+	}
+
+	p.handleStatus(w)
+}
+
+func persistAntiStarvation(path string, maxSticky, maxWait int) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return err
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return errors.New("expected YAML mapping at root")
+	}
+	root := doc.Content[0]
+	setYAMLInt(root, "maxStickyRequests", maxSticky)
+	setYAMLInt(root, "maxWaitSeconds", maxWait)
+
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(&doc); err != nil {
+		return err
+	}
+	if err := enc.Close(); err != nil {
+		return err
+	}
+	return os.WriteFile(path, buf.Bytes(), 0644)
+}
+
+func setYAMLInt(mapping *yaml.Node, key string, val int) {
+	strVal := fmt.Sprintf("%d", val)
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		if mapping.Content[i].Value == key {
+			mapping.Content[i+1].Kind = yaml.ScalarNode
+			mapping.Content[i+1].Tag = "!!int"
+			mapping.Content[i+1].Value = strVal
+			return
+		}
+	}
+	mapping.Content = append(mapping.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: strVal},
+	)
+}
+
 func (p *Pool) handleProxy(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
 	if err != nil {
@@ -803,6 +892,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("pool-proxy: %v", err)
 	}
+	pool.cfgPath = *cfgPath
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

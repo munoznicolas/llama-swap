@@ -6,19 +6,22 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
 type mockWorker struct {
-	server  *httptest.Server
-	mu      sync.Mutex
-	models  []string
-	loaded  string
-	served  []string
-	swaps   int
-	onReq   func(model string)
+	server *httptest.Server
+	mu     sync.Mutex
+	models []string
+	loaded string
+	served []string
+	swaps  int
+	onReq  func(model string)
 }
 
 func newMockWorker(models []string, initialLoaded string, onReq func(model string)) *mockWorker {
@@ -425,5 +428,71 @@ func TestPool_RejectsMissingSessionID(t *testing.T) {
 	_ = json.NewDecoder(resp.Body).Decode(&errBody)
 	if errBody.Error.Message != "missing required header: X-Session-ID" {
 		t.Fatalf("unexpected error message: %q", errBody.Error.Message)
+	}
+}
+
+func TestPool_UpdateAntiStarvationSettings(t *testing.T) {
+	w1 := newMockWorker([]string{"qwen4"}, "qwen4", nil)
+	defer w1.server.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "pool.yaml")
+	initialYAML := "# keep this comment\nlisten: \"127.0.0.1:8080\"\nmaxStickyRequests: 5\nmaxWaitSeconds: 120\nworkers: []\n"
+	if err := os.WriteFile(cfgPath, []byte(initialYAML), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	pool, err := NewPool(Config{
+		MaxStickyRequests: 5,
+		MaxWaitSeconds:    120,
+		Workers:           []WorkerConfig{{Name: "qwen-worker", URL: w1.server.URL}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.cfgPath = cfgPath
+	ts := httptest.NewServer(pool)
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/pool/settings", "application/json",
+		bytes.NewReader([]byte(`{"max_sticky_requests":-1,"max_wait_seconds":30}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("negative setting got status %d want 400", resp.StatusCode)
+	}
+
+	resp, err = http.Post(ts.URL+"/pool/settings", "application/json",
+		bytes.NewReader([]byte(`{"max_sticky_requests":2,"max_wait_seconds":45}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("valid setting got status %d want 200", resp.StatusCode)
+	}
+
+	var status struct {
+		MaxStickyRequests int `json:"max_sticky_requests"`
+		MaxWaitSeconds    int `json:"max_wait_seconds"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status.MaxStickyRequests != 2 || status.MaxWaitSeconds != 45 {
+		t.Fatalf("got %+v want {2 45}", status)
+	}
+
+	updated, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(updated)
+	if !strings.Contains(text, "# keep this comment") {
+		t.Fatalf("comment was lost:\n%s", text)
+	}
+	if !strings.Contains(text, "maxStickyRequests: 2") || !strings.Contains(text, "maxWaitSeconds: 45") {
+		t.Fatalf("YAML values not updated:\n%s", text)
 	}
 }

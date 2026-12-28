@@ -79,6 +79,21 @@ export default function App() {
     }
   }, []);
 
+  const handleSaveSettings = useCallback(async (maxSticky: number, maxWait: number) => {
+    const res = await fetch('/pool/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        max_sticky_requests: maxSticky,
+        max_wait_seconds: maxWait,
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    setStatus(await res.json());
+  }, []);
+
   const { nodes, edges } = useMemo(() => {
     const originSet = new Set<string>(status.recent_origins);
     for (const q of status.queue) originSet.add(q.origin || 'direct');
@@ -120,6 +135,7 @@ export default function App() {
         queueLength: status.queue_length,
         maxSticky: status.max_sticky_requests,
         maxWait: status.max_wait_seconds,
+        onSaveSettings: handleSaveSettings,
       },
     });
 
@@ -145,7 +161,7 @@ export default function App() {
     });
 
     return { nodes: outNodes, edges: outEdges };
-  }, [status, handleTogglePause, toggling]);
+  }, [status, handleTogglePause, handleSaveSettings, toggling]);
 
   const onlineCount = status.workers.filter((w) => w.healthy && !w.paused).length;
 
