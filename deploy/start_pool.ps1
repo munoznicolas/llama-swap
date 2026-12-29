@@ -1,5 +1,5 @@
 param(
-    [string]$RepoDir = "C:\Users\munoz\.gemini\antigravity\scratch\llama-swap"
+    [string]$RepoDir = "D:\Repositories\llama-swap"
 )
 
 $ErrorActionPreference = "Stop"
