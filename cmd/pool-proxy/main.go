@@ -557,6 +557,9 @@ func (p *Pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && (r.URL.Path == "/" || r.URL.Path == "/pool/ui"):
 		http.Redirect(w, r, "/pool/ui/", http.StatusFound)
 		return
+	case r.Method == http.MethodGet && r.URL.Path == "/favicon.ico":
+		faviconHandler().ServeHTTP(w, r)
+		return
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/pool/ui/"):
 		p.ui.ServeHTTP(w, r)
 		return

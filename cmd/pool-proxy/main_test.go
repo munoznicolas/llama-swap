@@ -496,3 +496,42 @@ func TestPool_UpdateAntiStarvationSettings(t *testing.T) {
 		t.Fatalf("YAML values not updated:\n%s", text)
 	}
 }
+
+func TestPool_ServesFaviconAndManifest(t *testing.T) {
+	w := newMockWorker([]string{"qwen4"}, "qwen4", nil)
+	defer w.server.Close()
+
+	pool, err := NewPool(Config{
+		Workers: []WorkerConfig{{Name: "worker-1", URL: w.server.URL}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(pool)
+	defer ts.Close()
+
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"/favicon.ico", "image/x-icon"},
+		{"/pool/ui/favicon.svg", "image/svg+xml"},
+		{"/pool/ui/favicon-96x96.png", "image/png"},
+		{"/pool/ui/apple-touch-icon.png", "image/png"},
+		{"/pool/ui/web-app-manifest-192x192.png", "image/png"},
+		{"/pool/ui/web-app-manifest-512x512.png", "image/png"},
+		{"/pool/ui/site.webmanifest", ""},
+	} {
+		resp, err := http.Get(ts.URL + tc.path)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s got status %d want 200", tc.path, resp.StatusCode)
+		}
+		if tc.want != "" && !strings.Contains(resp.Header.Get("Content-Type"), tc.want) {
+			t.Fatalf("%s got content-type %q want substring %q", tc.path, resp.Header.Get("Content-Type"), tc.want)
+		}
+	}
+}
