@@ -8,11 +8,15 @@ import {
   type Node,
 } from '@xyflow/react';
 import { OriginNode, QueueNode, WorkerNode, type QueueItem, type WorkerInfo } from './nodes';
+import Timeline, { type PoolEvent, type PoolMetrics } from './Timeline';
 
 interface PoolStatus {
+  now_iso?: string;
   workers: WorkerInfo[];
   queue_length: number;
   queue: QueueItem[];
+  events: PoolEvent[];
+  metrics: PoolMetrics;
   recent_origins: string[];
   max_sticky_requests: number;
   max_wait_seconds: number;
@@ -24,10 +28,25 @@ const NODE_TYPES = {
   worker: WorkerNode,
 };
 
+const EMPTY_METRICS: PoolMetrics = {
+  total_requests: 0,
+  warm_hits: 0,
+  cold_loads: 0,
+  swaps: 0,
+  errors: 0,
+  avg_wait_sec: 0,
+  max_wait_sec: 0,
+  avg_run_sec: 0,
+  swap_rate_pct: 0,
+  per_worker: {},
+};
+
 const INITIAL_STATUS: PoolStatus = {
   workers: [],
   queue_length: 0,
   queue: [],
+  events: [],
+  metrics: EMPTY_METRICS,
   recent_origins: [],
   max_sticky_requests: 0,
   max_wait_seconds: 0,
@@ -37,6 +56,7 @@ export default function App() {
   const [status, setStatus] = useState<PoolStatus>(INITIAL_STATUS);
   const [connected, setConnected] = useState(false);
   const [toggling, setToggling] = useState<string | null>(null);
+  const [tab, setTab] = useState<'timeline' | 'topology'>('timeline');
 
   useEffect(() => {
     let closed = false;
@@ -169,7 +189,7 @@ export default function App() {
     <div className="layout">
       <header className="topbar">
         <div className="topbar-title">
-          <span>Pool Topology</span>
+          <span>llama-swap · Pool & Recursos</span>
           <span className="live-pill">
             <span className={`dot ${connected ? 'dot-ok' : 'dot-warn'}`} />
             {connected ? 'Live' : 'Reconnecting'}
@@ -181,23 +201,56 @@ export default function App() {
           </span>
           <span>·</span>
           <span>{status.queue_length} en cola</span>
+          <span>·</span>
+          <span>{status.metrics?.swaps ?? 0} swaps</span>
         </div>
       </header>
 
-      <main className="canvas-wrap" aria-label="Diagrama de nodos y cola">
-        <ReactFlow
-          nodes={nodes}
-          edges={edges}
-          nodeTypes={NODE_TYPES}
-          fitView
-          fitViewOptions={{ padding: 0.25 }}
-          nodesConnectable={false}
-          proOptions={{ hideAttribution: true }}
+      <nav className="tabs" role="tablist" aria-label="Vistas de llama-swap">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'timeline'}
+          className={`tab-btn ${tab === 'timeline' ? 'is-active' : ''}`}
+          onClick={() => setTab('timeline')}
         >
-          <Background variant={BackgroundVariant.Dots} gap={20} size={1} />
-          <Controls showInteractive={false} />
-        </ReactFlow>
-      </main>
+          Timeline (Nodos)
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'topology'}
+          className={`tab-btn ${tab === 'topology' ? 'is-active' : ''}`}
+          onClick={() => setTab('topology')}
+        >
+          Topología
+        </button>
+      </nav>
+
+      {tab === 'timeline' ? (
+        <Timeline
+          workers={status.workers}
+          events={status.events || []}
+          metrics={status.metrics || EMPTY_METRICS}
+          nowIso={status.now_iso}
+          queueLength={status.queue_length}
+        />
+      ) : (
+        <main className="canvas-wrap" aria-label="Diagrama de nodos y cola">
+          <ReactFlow
+            nodes={nodes}
+            edges={edges}
+            nodeTypes={NODE_TYPES}
+            fitView
+            fitViewOptions={{ padding: 0.25 }}
+            nodesConnectable={false}
+            proOptions={{ hideAttribution: true }}
+          >
+            <Background variant={BackgroundVariant.Dots} gap={20} size={1} />
+            <Controls showInteractive={false} />
+          </ReactFlow>
+        </main>
+      )}
 
       <section className="queue-panel">
         <div className="queue-header">

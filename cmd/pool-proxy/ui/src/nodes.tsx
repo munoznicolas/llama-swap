@@ -9,8 +9,14 @@ export interface WorkerInfo {
   busy: boolean;
   loaded_model: string;
   available_models: string[];
+  active_req_id?: number;
   active_model: string;
   active_origin: string;
+  active_prev_model?: string;
+  active_swap?: boolean;
+  active_cold_load?: boolean;
+  active_started_at?: string;
+  active_wait_sec?: number;
   active_seconds: number;
 }
 

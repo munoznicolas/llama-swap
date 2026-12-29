@@ -171,6 +171,7 @@ var modelPostJSONRoutes = []string{
 	"/v1/audio/speech",
 	"/v1/audio/voices",
 	"/v1/images/generations",
+	"/v1/videos/generations",
 	"/sdapi/v1/txt2img",
 	"/sdapi/v1/img2img",
 	"/v1/systemone",
@@ -232,6 +233,7 @@ var meteredRoutes = map[string]hint.Task{
 	"/v1/messages/count_tokens": hint.TaskTokenCount,
 
 	"/v1/images/generations": hint.TaskImageGeneration,
+	"/v1/videos/generations": hint.TaskVideoGeneration,
 	"/sdapi/v1/txt2img":      hint.TaskImageGeneration,
 	"/v1/images/edits":       hint.TaskImageEdit,
 	"/sdapi/v1/img2img":      hint.TaskImageEdit,

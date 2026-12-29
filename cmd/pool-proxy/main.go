@@ -26,10 +26,27 @@ import (
 
 const (
 	defaultListen        = "127.0.0.1:8080"
-	maxRequestBodyBytes  = 64 << 20 // 64 MiB for multimodal base64 images
+	maxRequestBodyBytes  = 128 << 20 // 128 MiB for multimodal base64 images and video inputs
 	defaultProbeInterval = 5 * time.Second
 	recentOriginTTL      = 30 * time.Minute
+	maxHistoryEvents     = 200
 )
+
+type poolEvent struct {
+	ID         uint64  `json:"id"`
+	Worker     string  `json:"worker"`
+	Model      string  `json:"model"`
+	Origin     string  `json:"origin"`
+	PrevModel  string  `json:"prev_model,omitempty"`
+	Swap       bool    `json:"swap"`
+	ColdLoad   bool    `json:"cold_load"`
+	EnqueuedAt string  `json:"enqueued_at"`
+	StartedAt  string  `json:"started_at"`
+	EndedAt    string  `json:"ended_at,omitempty"`
+	WaitSec    float64 `json:"wait_sec"`
+	RunSec     float64 `json:"run_sec"`
+	Status     string  `json:"status"`
+}
 
 type Config struct {
 	Listen            string         `yaml:"listen"`
@@ -46,20 +63,25 @@ type WorkerConfig struct {
 }
 
 type worker struct {
-	name         string
-	baseURL      *url.URL
-	client       *http.Client
-	healthy      bool
-	paused       bool
-	busy         bool
-	loadedModel  string
-	activeModel  string
-	activeOrigin string
-	activeSince  time.Time
-	stickyGrants int
-	models       map[string]bool
-	modelIDs     []string
-	modelItems   []json.RawMessage
+	name             string
+	baseURL          *url.URL
+	client           *http.Client
+	healthy          bool
+	paused           bool
+	busy             bool
+	loadedModel      string
+	activeReqID      uint64
+	activeModel      string
+	activeOrigin     string
+	activePrevModel  string
+	activeSwap       bool
+	activeColdLoad   bool
+	activeEnqueuedAt time.Time
+	activeSince      time.Time
+	stickyGrants     int
+	models           map[string]bool
+	modelIDs         []string
+	modelItems       []json.RawMessage
 }
 
 func (w *worker) supports(model string) bool {
@@ -85,6 +107,7 @@ type Pool struct {
 	mu            sync.Mutex
 	queue         []*queuedReq
 	nextReqID     uint64
+	events        []poolEvent
 	recentOrigins map[string]time.Time
 	subs          map[chan struct{}]struct{}
 	now           func() time.Time
@@ -290,9 +313,52 @@ func (p *Pool) acquire(ctx context.Context, model, origin string) (*worker, erro
 
 func (p *Pool) release(w *worker, failed bool) {
 	p.mu.Lock()
+	now := p.now()
+	if w.busy && !w.activeSince.IsZero() {
+		enq := w.activeEnqueuedAt
+		if enq.IsZero() {
+			enq = w.activeSince
+		}
+		waitSec := w.activeSince.Sub(enq).Seconds()
+		if waitSec < 0 {
+			waitSec = 0
+		}
+		runSec := now.Sub(w.activeSince).Seconds()
+		if runSec < 0 {
+			runSec = 0
+		}
+		status := "ok"
+		if failed {
+			status = "error"
+		}
+		ev := poolEvent{
+			ID:         w.activeReqID,
+			Worker:     w.name,
+			Model:      w.activeModel,
+			Origin:     w.activeOrigin,
+			PrevModel:  w.activePrevModel,
+			Swap:       w.activeSwap,
+			ColdLoad:   w.activeColdLoad,
+			EnqueuedAt: enq.UTC().Format(time.RFC3339Nano),
+			StartedAt:  w.activeSince.UTC().Format(time.RFC3339Nano),
+			EndedAt:    now.UTC().Format(time.RFC3339Nano),
+			WaitSec:    round2(waitSec),
+			RunSec:     round2(runSec),
+			Status:     status,
+		}
+		p.events = append(p.events, ev)
+		if len(p.events) > maxHistoryEvents {
+			p.events = append([]poolEvent(nil), p.events[len(p.events)-maxHistoryEvents:]...)
+		}
+	}
 	w.busy = false
+	w.activeReqID = 0
 	w.activeModel = ""
 	w.activeOrigin = ""
+	w.activePrevModel = ""
+	w.activeSwap = false
+	w.activeColdLoad = false
+	w.activeEnqueuedAt = time.Time{}
 	w.activeSince = time.Time{}
 	if failed {
 		w.healthy = false
@@ -302,9 +368,24 @@ func (p *Pool) release(w *worker, failed bool) {
 	p.mu.Unlock()
 }
 
+func round2(v float64) float64 {
+	return float64(int(v*100+0.5)) / 100
+}
+
 func (p *Pool) hasEligibleWorkerLocked(model string) bool {
 	for _, w := range p.workers {
 		if w.healthy && !w.paused && w.supports(model) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Pool) hasOtherEligibleWorker(model string, exclude *worker) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, w := range p.workers {
+		if w != exclude && w.healthy && !w.paused && w.supports(model) {
 			return true
 		}
 	}
@@ -370,6 +451,12 @@ func (p *Pool) popMatchingLocked(pred func(*queuedReq) bool) *queuedReq {
 }
 
 func (p *Pool) assignLocked(w *worker, q *queuedReq, resetSticky bool) {
+	prev := w.loadedModel
+	w.activePrevModel = prev
+	w.activeSwap = prev != "" && q.model != "" && prev != q.model
+	w.activeColdLoad = prev == "" && q.model != ""
+	w.activeReqID = q.id
+	w.activeEnqueuedAt = q.enqueuedAt
 	w.loadedModel = q.model
 	w.activeModel = q.model
 	w.activeOrigin = q.origin
@@ -529,9 +616,22 @@ func (p *Pool) statusSnapshotLocked() map[string]any {
 		Busy            bool     `json:"busy"`
 		LoadedModel     string   `json:"loaded_model"`
 		AvailableModels []string `json:"available_models"`
+		ActiveReqID     uint64   `json:"active_req_id,omitempty"`
 		ActiveModel     string   `json:"active_model"`
 		ActiveOrigin    string   `json:"active_origin"`
+		ActivePrevModel string   `json:"active_prev_model,omitempty"`
+		ActiveSwap      bool     `json:"active_swap,omitempty"`
+		ActiveColdLoad  bool     `json:"active_cold_load,omitempty"`
+		ActiveStartedAt string   `json:"active_started_at,omitempty"`
+		ActiveWaitSec   float64  `json:"active_wait_sec,omitempty"`
 		ActiveSeconds   int      `json:"active_seconds"`
+	}
+	type workerMetrics struct {
+		Requests int     `json:"requests"`
+		WarmHits int     `json:"warm_hits"`
+		Swaps    int     `json:"swaps"`
+		BusySec  float64 `json:"busy_sec"`
+		WaitSec  float64 `json:"wait_sec"`
 	}
 	type queueItem struct {
 		ID          uint64 `json:"id"`
@@ -541,15 +641,26 @@ func (p *Pool) statusSnapshotLocked() map[string]any {
 	}
 
 	ws := make([]workerStatus, 0, len(p.workers))
+	perWorker := make(map[string]workerMetrics, len(p.workers))
 	for _, wk := range p.workers {
 		activeSec := 0
+		activeStartedAt := ""
+		activeWaitSec := 0.0
 		if wk.busy && !wk.activeSince.IsZero() {
 			activeSec = max(0, int(now.Sub(wk.activeSince).Seconds()))
+			activeStartedAt = wk.activeSince.UTC().Format(time.RFC3339Nano)
+			if !wk.activeEnqueuedAt.IsZero() {
+				wsec := wk.activeSince.Sub(wk.activeEnqueuedAt).Seconds()
+				if wsec > 0 {
+					activeWaitSec = round2(wsec)
+				}
+			}
 		}
 		avail := wk.modelIDs
 		if avail == nil {
 			avail = []string{}
 		}
+		perWorker[wk.name] = workerMetrics{}
 		ws = append(ws, workerStatus{
 			Name:            wk.name,
 			URL:             wk.baseURL.String(),
@@ -558,10 +669,64 @@ func (p *Pool) statusSnapshotLocked() map[string]any {
 			Busy:            wk.busy,
 			LoadedModel:     wk.loadedModel,
 			AvailableModels: avail,
+			ActiveReqID:     wk.activeReqID,
 			ActiveModel:     wk.activeModel,
 			ActiveOrigin:    wk.activeOrigin,
+			ActivePrevModel: wk.activePrevModel,
+			ActiveSwap:      wk.activeSwap,
+			ActiveColdLoad:  wk.activeColdLoad,
+			ActiveStartedAt: activeStartedAt,
+			ActiveWaitSec:   activeWaitSec,
 			ActiveSeconds:   activeSec,
 		})
+	}
+
+	eventsCopy := make([]poolEvent, len(p.events))
+	copy(eventsCopy, p.events)
+	var totalWait, maxWait, totalRun float64
+	warmHits, coldLoads, swaps, errCount := 0, 0, 0, 0
+	for _, ev := range eventsCopy {
+		totalWait += ev.WaitSec
+		totalRun += ev.RunSec
+		if ev.WaitSec > maxWait {
+			maxWait = ev.WaitSec
+		}
+		if ev.Status == "error" {
+			errCount++
+		}
+		wm := perWorker[ev.Worker]
+		wm.Requests++
+		wm.BusySec = round2(wm.BusySec + ev.RunSec)
+		wm.WaitSec = round2(wm.WaitSec + ev.WaitSec)
+		if ev.Swap {
+			swaps++
+			wm.Swaps++
+		} else if ev.ColdLoad {
+			coldLoads++
+		} else {
+			warmHits++
+			wm.WarmHits++
+		}
+		perWorker[ev.Worker] = wm
+	}
+	totalReq := len(eventsCopy)
+	avgWait, avgRun, swapRate := 0.0, 0.0, 0.0
+	if totalReq > 0 {
+		avgWait = round2(totalWait / float64(totalReq))
+		avgRun = round2(totalRun / float64(totalReq))
+		swapRate = round2((float64(swaps) / float64(totalReq)) * 100)
+	}
+	metrics := map[string]any{
+		"total_requests": totalReq,
+		"warm_hits":      warmHits,
+		"cold_loads":     coldLoads,
+		"swaps":          swaps,
+		"errors":         errCount,
+		"avg_wait_sec":   avgWait,
+		"max_wait_sec":   round2(maxWait),
+		"avg_run_sec":    avgRun,
+		"swap_rate_pct":  swapRate,
+		"per_worker":     perWorker,
 	}
 
 	queuedModels := make([]string, 0, len(p.queue))
@@ -587,10 +752,13 @@ func (p *Pool) statusSnapshotLocked() map[string]any {
 	sort.Strings(origins)
 
 	return map[string]any{
+		"now_iso":             now.UTC().Format(time.RFC3339Nano),
 		"workers":             ws,
 		"queue_length":        len(queueItems),
 		"queued_models":       queuedModels,
 		"queue":               queueItems,
+		"events":              eventsCopy,
+		"metrics":             metrics,
 		"recent_origins":      origins,
 		"max_sticky_requests": p.cfg.MaxStickyRequests,
 		"max_wait_seconds":    p.cfg.MaxWaitSeconds,
@@ -836,6 +1004,44 @@ func (p *Pool) handleProxy(w http.ResponseWriter, r *http.Request) {
 			p.release(wk, true)
 			log.Printf("pool-proxy: worker %s failed (%v), failing over", wk.name, err)
 			continue
+		}
+
+		if resp.StatusCode >= http.StatusBadGateway && attempt+1 < len(p.workers) && p.hasOtherEligibleWorker(model, wk) {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			lastErr = fmt.Errorf("worker %s returned HTTP %d", wk.name, resp.StatusCode)
+			p.release(wk, true)
+			log.Printf("pool-proxy: worker %s returned HTTP %d, failing over", wk.name, resp.StatusCode)
+			continue
+		}
+
+		isSSE := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+		if !isSSE {
+			respBody, readErr := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if readErr != nil {
+				lastErr = readErr
+				if r.Context().Err() != nil {
+					p.release(wk, false)
+					return
+				}
+				p.release(wk, true)
+				log.Printf("pool-proxy: worker %s dropped mid-response (%v), failing over", wk.name, readErr)
+				continue
+			}
+			for k, vals := range resp.Header {
+				if strings.HasPrefix(strings.ToLower(k), "access-control-") {
+					continue
+				}
+				for _, v := range vals {
+					w.Header().Add(k, v)
+				}
+			}
+			w.Header().Set("X-Pool-Worker", wk.name)
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(respBody)
+			p.release(wk, false)
+			return
 		}
 
 		for k, vals := range resp.Header {
