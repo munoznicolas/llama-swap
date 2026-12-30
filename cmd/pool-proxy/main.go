@@ -14,7 +14,9 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -33,25 +35,44 @@ const (
 )
 
 type poolEvent struct {
-	ID         uint64  `json:"id"`
-	Worker     string  `json:"worker"`
-	Model      string  `json:"model"`
-	Origin     string  `json:"origin"`
-	PrevModel  string  `json:"prev_model,omitempty"`
-	Swap       bool    `json:"swap"`
-	ColdLoad   bool    `json:"cold_load"`
-	EnqueuedAt string  `json:"enqueued_at"`
-	StartedAt  string  `json:"started_at"`
-	EndedAt    string  `json:"ended_at,omitempty"`
-	WaitSec    float64 `json:"wait_sec"`
-	RunSec     float64 `json:"run_sec"`
-	Status     string  `json:"status"`
+	ID                   uint64   `json:"id"`
+	Attempt              int      `json:"attempt,omitempty"`
+	Worker               string   `json:"worker"`
+	Model                string   `json:"model"`
+	Origin               string   `json:"origin"`
+	PrevModel            string   `json:"prev_model,omitempty"`
+	Endpoint             string   `json:"endpoint,omitempty"`
+	HTTPMethod           string   `json:"http_method,omitempty"`
+	IsStream             bool     `json:"is_stream,omitempty"`
+	Swap                 bool     `json:"swap"`
+	ColdLoad             bool     `json:"cold_load"`
+	QueueDepthAtEnqueue  int      `json:"queue_depth_at_enqueue,omitempty"`
+	ActiveWorkersAtStart int      `json:"active_workers_at_start,omitempty"`
+	EnqueuedAt           string   `json:"enqueued_at"`
+	StartedAt            string   `json:"started_at"`
+	EndedAt              string   `json:"ended_at,omitempty"`
+	StartedAtMs          int64    `json:"started_at_ms,omitempty"`
+	EndedAtMs            int64    `json:"ended_at_ms,omitempty"`
+	WaitSec              float64  `json:"wait_sec"`
+	TTFBSec              *float64 `json:"ttfb_sec,omitempty"`
+	RunSec               float64  `json:"run_sec"`
+	TotalSec             float64  `json:"total_sec,omitempty"`
+	HTTPStatus           int      `json:"http_status,omitempty"`
+	Status               string   `json:"status"`
+	ErrorMsg             string   `json:"error_msg,omitempty"`
+	ReqBytes             int      `json:"req_bytes,omitempty"`
+	RespBytes            int      `json:"resp_bytes,omitempty"`
+	PromptTokens         *int     `json:"prompt_tokens,omitempty"`
+	CompletionTokens     *int     `json:"completion_tokens,omitempty"`
+	TotalTokens          *int     `json:"total_tokens,omitempty"`
+	TokensPerSec         *float64 `json:"tokens_per_sec,omitempty"`
 }
 
 type Config struct {
 	Listen            string         `yaml:"listen"`
 	MaxStickyRequests int            `yaml:"maxStickyRequests"`
 	MaxWaitSeconds    int            `yaml:"maxWaitSeconds"`
+	TelemetryDBPath   string         `yaml:"telemetryDbPath"`
 	Workers           []WorkerConfig `yaml:"workers"`
 }
 
@@ -63,25 +84,32 @@ type WorkerConfig struct {
 }
 
 type worker struct {
-	name             string
-	baseURL          *url.URL
-	client           *http.Client
-	healthy          bool
-	paused           bool
-	busy             bool
-	loadedModel      string
-	activeReqID      uint64
-	activeModel      string
-	activeOrigin     string
-	activePrevModel  string
-	activeSwap       bool
-	activeColdLoad   bool
-	activeEnqueuedAt time.Time
-	activeSince      time.Time
-	stickyGrants     int
-	models           map[string]bool
-	modelIDs         []string
-	modelItems       []json.RawMessage
+	name                 string
+	baseURL              *url.URL
+	client               *http.Client
+	healthy              bool
+	probeInitialized     bool
+	paused               bool
+	busy                 bool
+	loadedModel          string
+	activeReqID          uint64
+	activeAttempt        int
+	activeModel          string
+	activeOrigin         string
+	activePrevModel      string
+	activeEndpoint       string
+	activeHTTPMethod     string
+	activeReqBytes       int
+	activeQueueDepth     int
+	activeWorkersAtStart int
+	activeSwap           bool
+	activeColdLoad       bool
+	activeEnqueuedAt     time.Time
+	activeSince          time.Time
+	stickyGrants         int
+	models               map[string]bool
+	modelIDs             []string
+	modelItems           []json.RawMessage
 }
 
 func (w *worker) supports(model string) bool {
@@ -91,10 +119,36 @@ func (w *worker) supports(model string) bool {
 	return w.models[model]
 }
 
+type acquireMeta struct {
+	attempt    int
+	endpoint   string
+	httpMethod string
+	reqBytes   int
+}
+
+type releaseOutcome struct {
+	failed           bool
+	status           string
+	httpStatus       int
+	isStream         bool
+	ttfbSec          *float64
+	respBytes        int
+	errorMsg         string
+	promptTokens     *int
+	completionTokens *int
+	totalTokens      *int
+	tokensPerSec     *float64
+}
+
 type queuedReq struct {
 	id         uint64
+	attempt    int
 	model      string
 	origin     string
+	endpoint   string
+	httpMethod string
+	reqBytes   int
+	queueDepth int
 	enqueuedAt time.Time
 	ctx        context.Context
 	assign     chan *worker
@@ -108,10 +162,12 @@ type Pool struct {
 	queue         []*queuedReq
 	nextReqID     uint64
 	events        []poolEvent
+	eventsVersion uint64
 	recentOrigins map[string]time.Time
 	subs          map[chan struct{}]struct{}
 	now           func() time.Time
 	ui            http.Handler
+	store         *telemetryStore
 }
 
 func NewPool(cfg Config) (*Pool, error) {
@@ -196,9 +252,42 @@ func (p *Pool) ProbeAll(ctx context.Context) {
 	p.mu.Unlock()
 }
 
+func (p *Pool) recordWorkerStateAsync(ev workerStateEvent) {
+	if p.store == nil {
+		return
+	}
+	if err := p.store.RecordWorkerState(context.Background(), ev); err != nil {
+		log.Printf("pool-proxy: failed to record worker state for %s: %v", ev.Worker, err)
+	}
+}
+
 func (p *Pool) probeWorker(ctx context.Context, w *worker) {
 	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
+
+	markUnhealthy := func(detail string) {
+		var stateEv *workerStateEvent
+		p.mu.Lock()
+		wasHealthy := w.healthy
+		wasInit := w.probeInitialized
+		w.healthy = false
+		w.probeInitialized = true
+		if !wasInit || wasHealthy {
+			stateEv = &workerStateEvent{
+				TS:          p.now(),
+				Worker:      w.name,
+				EventType:   "unhealthy",
+				Healthy:     false,
+				Paused:      w.paused,
+				LoadedModel: w.loadedModel,
+				Detail:      detail,
+			}
+		}
+		p.mu.Unlock()
+		if stateEv != nil {
+			p.recordWorkerStateAsync(*stateEv)
+		}
+	}
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, w.baseURL.String()+"/v1/models", nil)
 	if err != nil {
@@ -206,18 +295,18 @@ func (p *Pool) probeWorker(ctx context.Context, w *worker) {
 	}
 	resp, err := w.client.Do(req)
 	if err != nil {
-		p.mu.Lock()
-		w.healthy = false
-		p.mu.Unlock()
+		markUnhealthy(err.Error())
 		return
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil || resp.StatusCode != http.StatusOK {
-		p.mu.Lock()
-		w.healthy = false
-		p.mu.Unlock()
+		detail := fmt.Sprintf("http %d", resp.StatusCode)
+		if err != nil {
+			detail = err.Error()
+		}
+		markUnhealthy(detail)
 		return
 	}
 
@@ -225,9 +314,7 @@ func (p *Pool) probeWorker(ctx context.Context, w *worker) {
 		Data []json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		p.mu.Lock()
-		w.healthy = false
-		p.mu.Unlock()
+		markUnhealthy("invalid json")
 		return
 	}
 
@@ -251,22 +338,52 @@ func (p *Pool) probeWorker(ctx context.Context, w *worker) {
 		}
 	}
 
+	var stateEvents []workerStateEvent
 	p.mu.Lock()
+	wasHealthy := w.healthy
+	wasInit := w.probeInitialized
+	prevLoaded := w.loadedModel
+	now := p.now()
 	w.healthy = true
+	w.probeInitialized = true
 	w.models = models
 	w.modelIDs = modelIDs
 	w.modelItems = parsed.Data
 	if !w.busy {
 		w.loadedModel = loaded
 	}
+	if !wasInit || !wasHealthy {
+		stateEvents = append(stateEvents, workerStateEvent{
+			TS:          now,
+			Worker:      w.name,
+			EventType:   "healthy",
+			Healthy:     true,
+			Paused:      w.paused,
+			LoadedModel: w.loadedModel,
+		})
+	} else if !w.busy && prevLoaded != w.loadedModel {
+		stateEvents = append(stateEvents, workerStateEvent{
+			TS:          now,
+			Worker:      w.name,
+			EventType:   "model_changed",
+			Healthy:     true,
+			Paused:      w.paused,
+			LoadedModel: w.loadedModel,
+			Detail:      prevLoaded + "->" + w.loadedModel,
+		})
+	}
 	p.mu.Unlock()
+
+	for _, ev := range stateEvents {
+		p.recordWorkerStateAsync(ev)
+	}
 }
 
 func extractOrigin(r *http.Request) string {
 	return strings.TrimSpace(r.Header.Get("X-Session-ID"))
 }
 
-func (p *Pool) acquire(ctx context.Context, model, origin string) (*worker, error) {
+func (p *Pool) acquire(ctx context.Context, model, origin string, meta acquireMeta) (*worker, error) {
 	p.mu.Lock()
 	if !p.hasEligibleWorkerLocked(model) {
 		p.mu.Unlock()
@@ -277,10 +394,19 @@ func (p *Pool) acquire(ctx context.Context, model, origin string) (*worker, erro
 	if origin != "" {
 		p.recentOrigins[origin] = now
 	}
+	attempt := meta.attempt
+	if attempt <= 0 {
+		attempt = 1
+	}
 	qr := &queuedReq{
 		id:         p.nextReqID,
+		attempt:    attempt,
 		model:      model,
 		origin:     origin,
+		endpoint:   meta.endpoint,
+		httpMethod: meta.httpMethod,
+		reqBytes:   meta.reqBytes,
+		queueDepth: len(p.queue),
 		enqueuedAt: now,
 		ctx:        ctx,
 		assign:     make(chan *worker, 1),
@@ -311,7 +437,8 @@ func (p *Pool) acquire(ctx context.Context, model, origin string) (*worker, erro
 	}
 }
 
-func (p *Pool) release(w *worker, failed bool) {
+func (p *Pool) release(w *worker, out releaseOutcome) {
+	var recorded *poolEvent
 	p.mu.Lock()
 	now := p.now()
 	if w.busy && !w.activeSince.IsZero() {
@@ -327,45 +454,87 @@ func (p *Pool) release(w *worker, failed bool) {
 		if runSec < 0 {
 			runSec = 0
 		}
-		status := "ok"
-		if failed {
-			status = "error"
+		status := out.status
+		if status == "" {
+			if out.failed {
+				status = "error"
+			} else {
+				status = "ok"
+			}
+		}
+		tps := out.tokensPerSec
+		if tps == nil && out.completionTokens != nil && *out.completionTokens > 0 && runSec > 0.01 {
+			v := round2(float64(*out.completionTokens) / runSec)
+			tps = &v
 		}
 		ev := poolEvent{
-			ID:         w.activeReqID,
-			Worker:     w.name,
-			Model:      w.activeModel,
-			Origin:     w.activeOrigin,
-			PrevModel:  w.activePrevModel,
-			Swap:       w.activeSwap,
-			ColdLoad:   w.activeColdLoad,
-			EnqueuedAt: enq.UTC().Format(time.RFC3339Nano),
-			StartedAt:  w.activeSince.UTC().Format(time.RFC3339Nano),
-			EndedAt:    now.UTC().Format(time.RFC3339Nano),
-			WaitSec:    round2(waitSec),
-			RunSec:     round2(runSec),
-			Status:     status,
+			ID:                   w.activeReqID,
+			Attempt:              w.activeAttempt,
+			Worker:               w.name,
+			Model:                w.activeModel,
+			Origin:               w.activeOrigin,
+			PrevModel:            w.activePrevModel,
+			Endpoint:             w.activeEndpoint,
+			HTTPMethod:           w.activeHTTPMethod,
+			IsStream:             out.isStream,
+			Swap:                 w.activeSwap,
+			ColdLoad:             w.activeColdLoad,
+			QueueDepthAtEnqueue:  w.activeQueueDepth,
+			ActiveWorkersAtStart: w.activeWorkersAtStart,
+			EnqueuedAt:           enq.UTC().Format(time.RFC3339Nano),
+			StartedAt:            w.activeSince.UTC().Format(time.RFC3339Nano),
+			EndedAt:              now.UTC().Format(time.RFC3339Nano),
+			StartedAtMs:          w.activeSince.UTC().UnixMilli(),
+			EndedAtMs:            now.UTC().UnixMilli(),
+			WaitSec:              round2(waitSec),
+			TTFBSec:              out.ttfbSec,
+			RunSec:               round2(runSec),
+			TotalSec:             round2(waitSec + runSec),
+			HTTPStatus:           out.httpStatus,
+			Status:               status,
+			ErrorMsg:             out.errorMsg,
+			ReqBytes:             w.activeReqBytes,
+			RespBytes:            out.respBytes,
+			PromptTokens:         out.promptTokens,
+			CompletionTokens:     out.completionTokens,
+			TotalTokens:          out.totalTokens,
+			TokensPerSec:         tps,
 		}
+		recorded = &ev
 		p.events = append(p.events, ev)
 		if len(p.events) > maxHistoryEvents {
 			p.events = append([]poolEvent(nil), p.events[len(p.events)-maxHistoryEvents:]...)
 		}
+		p.eventsVersion++
 	}
 	w.busy = false
 	w.activeReqID = 0
+	w.activeAttempt = 0
 	w.activeModel = ""
 	w.activeOrigin = ""
 	w.activePrevModel = ""
+	w.activeEndpoint = ""
+	w.activeHTTPMethod = ""
+	w.activeReqBytes = 0
+	w.activeQueueDepth = 0
+	w.activeWorkersAtStart = 0
 	w.activeSwap = false
 	w.activeColdLoad = false
 	w.activeEnqueuedAt = time.Time{}
 	w.activeSince = time.Time{}
-	if failed {
+	if out.failed {
 		w.healthy = false
 	}
 	p.dispatchLocked()
 	p.notifyLocked()
+	store := p.store
 	p.mu.Unlock()
+
+	if recorded != nil && store != nil {
+		if err := store.RecordRequest(context.Background(), *recorded); err != nil {
+			log.Printf("pool-proxy: failed to persist telemetry event %d: %v", recorded.ID, err)
+		}
+	}
 }
 
 func round2(v float64) float64 {
@@ -451,11 +620,23 @@ func (p *Pool) popMatchingLocked(pred func(*queuedReq) bool) *queuedReq {
 }
 
 func (p *Pool) assignLocked(w *worker, q *queuedReq, resetSticky bool) {
+	activeCount := 1
+	for _, other := range p.workers {
+		if other != w && other.busy {
+			activeCount++
+		}
+	}
 	prev := w.loadedModel
 	w.activePrevModel = prev
 	w.activeSwap = prev != "" && q.model != "" && prev != q.model
 	w.activeColdLoad = prev == "" && q.model != ""
 	w.activeReqID = q.id
+	w.activeAttempt = q.attempt
+	w.activeEndpoint = q.endpoint
+	w.activeHTTPMethod = q.httpMethod
+	w.activeReqBytes = q.reqBytes
+	w.activeQueueDepth = q.queueDepth
+	w.activeWorkersAtStart = activeCount
 	w.activeEnqueuedAt = q.enqueuedAt
 	w.loadedModel = q.model
 	w.activeModel = q.model
@@ -569,6 +750,9 @@ func (p *Pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && r.URL.Path == "/pool/status":
 		p.handleStatus(w)
 		return
+	case r.Method == http.MethodGet && r.URL.Path == "/pool/telemetry":
+		p.handleTelemetry(w, r)
+		return
 	case r.Method == http.MethodGet && r.URL.Path == "/pool/events":
 		p.handleEvents(w, r)
 		return
@@ -629,13 +813,6 @@ func (p *Pool) statusSnapshotLocked() map[string]any {
 		ActiveWaitSec   float64  `json:"active_wait_sec,omitempty"`
 		ActiveSeconds   int      `json:"active_seconds"`
 	}
-	type workerMetrics struct {
-		Requests int     `json:"requests"`
-		WarmHits int     `json:"warm_hits"`
-		Swaps    int     `json:"swaps"`
-		BusySec  float64 `json:"busy_sec"`
-		WaitSec  float64 `json:"wait_sec"`
-	}
 	type queueItem struct {
 		ID          uint64 `json:"id"`
 		Model       string `json:"model"`
@@ -644,8 +821,9 @@ func (p *Pool) statusSnapshotLocked() map[string]any {
 	}
 
 	ws := make([]workerStatus, 0, len(p.workers))
-	perWorker := make(map[string]workerMetrics, len(p.workers))
+	workerNames := make([]string, 0, len(p.workers))
 	for _, wk := range p.workers {
+		workerNames = append(workerNames, wk.name)
 		activeSec := 0
 		activeStartedAt := ""
 		activeWaitSec := 0.0
@@ -663,7 +841,6 @@ func (p *Pool) statusSnapshotLocked() map[string]any {
 		if avail == nil {
 			avail = []string{}
 		}
-		perWorker[wk.name] = workerMetrics{}
 		ws = append(ws, workerStatus{
 			Name:            wk.name,
 			URL:             wk.baseURL.String(),
@@ -686,51 +863,7 @@ func (p *Pool) statusSnapshotLocked() map[string]any {
 
 	eventsCopy := make([]poolEvent, len(p.events))
 	copy(eventsCopy, p.events)
-	var totalWait, maxWait, totalRun float64
-	warmHits, coldLoads, swaps, errCount := 0, 0, 0, 0
-	for _, ev := range eventsCopy {
-		totalWait += ev.WaitSec
-		totalRun += ev.RunSec
-		if ev.WaitSec > maxWait {
-			maxWait = ev.WaitSec
-		}
-		if ev.Status == "error" {
-			errCount++
-		}
-		wm := perWorker[ev.Worker]
-		wm.Requests++
-		wm.BusySec = round2(wm.BusySec + ev.RunSec)
-		wm.WaitSec = round2(wm.WaitSec + ev.WaitSec)
-		if ev.Swap {
-			swaps++
-			wm.Swaps++
-		} else if ev.ColdLoad {
-			coldLoads++
-		} else {
-			warmHits++
-			wm.WarmHits++
-		}
-		perWorker[ev.Worker] = wm
-	}
-	totalReq := len(eventsCopy)
-	avgWait, avgRun, swapRate := 0.0, 0.0, 0.0
-	if totalReq > 0 {
-		avgWait = round2(totalWait / float64(totalReq))
-		avgRun = round2(totalRun / float64(totalReq))
-		swapRate = round2((float64(swaps) / float64(totalReq)) * 100)
-	}
-	metrics := map[string]any{
-		"total_requests": totalReq,
-		"warm_hits":      warmHits,
-		"cold_loads":     coldLoads,
-		"swaps":          swaps,
-		"errors":         errCount,
-		"avg_wait_sec":   avgWait,
-		"max_wait_sec":   round2(maxWait),
-		"avg_run_sec":    avgRun,
-		"swap_rate_pct":  swapRate,
-		"per_worker":     perWorker,
-	}
+	metrics := computeMetrics(eventsCopy, workerNames, 0)
 
 	queuedModels := make([]string, 0, len(p.queue))
 	queueItems := make([]queueItem, 0, len(p.queue))
@@ -761,11 +894,99 @@ func (p *Pool) statusSnapshotLocked() map[string]any {
 		"queued_models":       queuedModels,
 		"queue":               queueItems,
 		"events":              eventsCopy,
+		"events_version":      p.eventsVersion,
 		"metrics":             metrics,
 		"recent_origins":      origins,
 		"max_sticky_requests": p.cfg.MaxStickyRequests,
 		"max_wait_seconds":    p.cfg.MaxWaitSeconds,
 	}
+}
+
+func (p *Pool) handleTelemetry(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	now := p.now().UTC()
+	toMs := now.UnixMilli()
+	var fromMs int64
+
+	if rawFrom := strings.TrimSpace(q.Get("from")); rawFrom != "" {
+		parsedFrom, err := strconv.ParseInt(rawFrom, 10, 64)
+		if err != nil {
+			http.Error(w, "invalid from timestamp", http.StatusBadRequest)
+			return
+		}
+		fromMs = parsedFrom
+		if rawTo := strings.TrimSpace(q.Get("to")); rawTo != "" {
+			parsedTo, err := strconv.ParseInt(rawTo, 10, 64)
+			if err != nil {
+				http.Error(w, "invalid to timestamp", http.StatusBadRequest)
+				return
+			}
+			toMs = parsedTo
+		}
+	} else {
+		dur, ok := parseTelemetryRange(q.Get("range"))
+		if !ok {
+			http.Error(w, "invalid range (expected 1h, 4h, 12h, 1d, 3d, 1w)", http.StatusBadRequest)
+			return
+		}
+		fromMs = now.Add(-dur).UnixMilli()
+	}
+	if fromMs > toMs {
+		fromMs, toMs = toMs, fromMs
+	}
+
+	p.mu.Lock()
+	workerNames := make([]string, 0, len(p.workers))
+	for _, wk := range p.workers {
+		workerNames = append(workerNames, wk.name)
+	}
+	store := p.store
+	memEvents := append([]poolEvent(nil), p.events...)
+	p.mu.Unlock()
+
+	var events []poolEvent
+	if store != nil {
+		var err error
+		events, err = store.QueryRange(r.Context(), fromMs, toMs)
+		if err != nil {
+			log.Printf("pool-proxy: telemetry query error: %v", err)
+			http.Error(w, "failed to query telemetry", http.StatusInternalServerError)
+			return
+		}
+	} else {
+		events = make([]poolEvent, 0, len(memEvents))
+		for _, ev := range memEvents {
+			sMs := ev.StartedAtMs
+			eMs := ev.EndedAtMs
+			if sMs == 0 {
+				if t, err := time.Parse(time.RFC3339Nano, ev.StartedAt); err == nil {
+					sMs = t.UnixMilli()
+				}
+			}
+			if eMs == 0 {
+				if t, err := time.Parse(time.RFC3339Nano, ev.EndedAt); err == nil {
+					eMs = t.UnixMilli()
+				} else {
+					eMs = sMs
+				}
+			}
+			if eMs >= fromMs && sMs <= toMs {
+				events = append(events, ev)
+			}
+		}
+	}
+
+	windowSec := float64(toMs-fromMs) / 1000.0
+	metrics := computeMetrics(events, workerNames, windowSec)
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"now_iso": now.Format(time.RFC3339Nano),
+		"from_ms": fromMs,
+		"to_ms":   toMs,
+		"events":  events,
+		"metrics": metrics,
+	})
 }
 
 func (p *Pool) handleStatus(w http.ResponseWriter) {
@@ -854,8 +1075,21 @@ func (p *Pool) handleWorkerControl(w http.ResponseWriter, r *http.Request) {
 	if !target.paused {
 		p.dispatchLocked()
 	}
+	stateEv := workerStateEvent{
+		TS:          p.now(),
+		Worker:      target.name,
+		EventType:   action + "d",
+		Healthy:     target.healthy,
+		Paused:      target.paused,
+		LoadedModel: target.loadedModel,
+	}
+	if action == "resume" {
+		stateEv.EventType = "resumed"
+	}
 	p.notifyLocked()
 	p.mu.Unlock()
+
+	p.recordWorkerStateAsync(stateEv)
 
 	p.handleStatus(w)
 }
@@ -945,6 +1179,48 @@ func setYAMLInt(mapping *yaml.Node, key string, val int) {
 	)
 }
 
+func extractUsageStats(raw []byte) (promptTok, compTok, totalTok *int, tps *float64) {
+	if len(raw) == 0 || !gjson.ValidBytes(raw) {
+		return nil, nil, nil, nil
+	}
+	if r := gjson.GetBytes(raw, "usage.prompt_tokens"); r.Exists() {
+		v := int(r.Int())
+		promptTok = &v
+	}
+	if r := gjson.GetBytes(raw, "usage.completion_tokens"); r.Exists() {
+		v := int(r.Int())
+		compTok = &v
+	}
+	if r := gjson.GetBytes(raw, "usage.total_tokens"); r.Exists() {
+		v := int(r.Int())
+		totalTok = &v
+	}
+	if r := gjson.GetBytes(raw, "timings.predicted_per_second"); r.Exists() && r.Float() > 0 {
+		v := round2(r.Float())
+		tps = &v
+	}
+	return promptTok, compTok, totalTok, tps
+}
+
+func extractSSEUsageStats(tail []byte) (promptTok, compTok, totalTok *int, tps *float64) {
+	lines := bytes.Split(tail, []byte("\n"))
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := bytes.TrimSpace(lines[i])
+		if !bytes.HasPrefix(line, []byte("data:")) {
+			continue
+		}
+		payload := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
+		if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
+			continue
+		}
+		pt, ct, tt, sp := extractUsageStats(payload)
+		if pt != nil || ct != nil || tt != nil || sp != nil {
+			return pt, ct, tt, sp
+		}
+	}
+	return nil, nil, nil, nil
+}
+
 func (p *Pool) handleProxy(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
 	if err != nil {
@@ -971,7 +1247,12 @@ func (p *Pool) handleProxy(w http.ResponseWriter, r *http.Request) {
 
 	var lastErr error
 	for attempt := 0; attempt < len(p.workers); attempt++ {
-		wk, err := p.acquire(r.Context(), model, origin)
+		wk, err := p.acquire(r.Context(), model, origin, acquireMeta{
+			attempt:    attempt + 1,
+			endpoint:   r.URL.Path,
+			httpMethod: r.Method,
+			reqBytes:   len(body),
+		})
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return
@@ -979,11 +1260,12 @@ func (p *Pool) handleProxy(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, fmt.Sprintf(`{"error":{"message":%q}}`, err.Error()), http.StatusServiceUnavailable)
 			return
 		}
+		dispatchAt := p.now()
 
 		targetURL := wk.baseURL.String() + r.URL.RequestURI()
 		outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(body))
 		if err != nil {
-			p.release(wk, false)
+			p.release(wk, releaseOutcome{status: "error", errorMsg: err.Error()})
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -1000,20 +1282,28 @@ func (p *Pool) handleProxy(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			lastErr = err
 			if r.Context().Err() != nil {
-				p.release(wk, false)
+				p.release(wk, releaseOutcome{status: "canceled", errorMsg: r.Context().Err().Error()})
 				return
 			}
 			// Transport failure before response headers: mark worker unhealthy and fail over.
-			p.release(wk, true)
+			p.release(wk, releaseOutcome{failed: true, status: "failover", errorMsg: err.Error()})
 			log.Printf("pool-proxy: worker %s failed (%v), failing over", wk.name, err)
 			continue
 		}
+
+		ttfb := round2(max(0.0, p.now().Sub(dispatchAt).Seconds()))
 
 		if resp.StatusCode >= http.StatusBadGateway && attempt+1 < len(p.workers) && p.hasOtherEligibleWorker(model, wk) {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			resp.Body.Close()
 			lastErr = fmt.Errorf("worker %s returned HTTP %d", wk.name, resp.StatusCode)
-			p.release(wk, true)
+			p.release(wk, releaseOutcome{
+				failed:     true,
+				status:     "failover",
+				httpStatus: resp.StatusCode,
+				ttfbSec:    &ttfb,
+				errorMsg:   lastErr.Error(),
+			})
 			log.Printf("pool-proxy: worker %s returned HTTP %d, failing over", wk.name, resp.StatusCode)
 			continue
 		}
@@ -1025,10 +1315,23 @@ func (p *Pool) handleProxy(w http.ResponseWriter, r *http.Request) {
 			if readErr != nil {
 				lastErr = readErr
 				if r.Context().Err() != nil {
-					p.release(wk, false)
+					p.release(wk, releaseOutcome{
+						status:     "canceled",
+						httpStatus: resp.StatusCode,
+						ttfbSec:    &ttfb,
+						respBytes:  len(respBody),
+						errorMsg:   r.Context().Err().Error(),
+					})
 					return
 				}
-				p.release(wk, true)
+				p.release(wk, releaseOutcome{
+					failed:     true,
+					status:     "failover",
+					httpStatus: resp.StatusCode,
+					ttfbSec:    &ttfb,
+					respBytes:  len(respBody),
+					errorMsg:   readErr.Error(),
+				})
 				log.Printf("pool-proxy: worker %s dropped mid-response (%v), failing over", wk.name, readErr)
 				continue
 			}
@@ -1043,7 +1346,25 @@ func (p *Pool) handleProxy(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Pool-Worker", wk.name)
 			w.WriteHeader(resp.StatusCode)
 			_, _ = w.Write(respBody)
-			p.release(wk, false)
+
+			pt, ct, tt, tps := extractUsageStats(respBody)
+			st := "ok"
+			errMsg := ""
+			if resp.StatusCode >= 400 {
+				st = "error"
+				errMsg = fmt.Sprintf("HTTP %d", resp.StatusCode)
+			}
+			p.release(wk, releaseOutcome{
+				status:           st,
+				httpStatus:       resp.StatusCode,
+				ttfbSec:          &ttfb,
+				respBytes:        len(respBody),
+				errorMsg:         errMsg,
+				promptTokens:     pt,
+				completionTokens: ct,
+				totalTokens:      tt,
+				tokensPerSec:     tps,
+			})
 			return
 		}
 
@@ -1057,23 +1378,68 @@ func (p *Pool) handleProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("X-Pool-Worker", wk.name)
 		w.WriteHeader(resp.StatusCode)
+
+		const maxTailBytes = 8192
+		var tailBuf []byte
+		totalRespBytes := 0
+		var streamErr error
 		if flusher, ok := w.(http.Flusher); ok {
 			buf := make([]byte, 32*1024)
 			for {
 				n, readErr := resp.Body.Read(buf)
 				if n > 0 {
-					_, _ = w.Write(buf[:n])
+					chunk := buf[:n]
+					totalRespBytes += n
+					if n >= maxTailBytes {
+						tailBuf = append(tailBuf[:0], chunk[n-maxTailBytes:]...)
+					} else {
+						tailBuf = append(tailBuf, chunk...)
+						if len(tailBuf) > maxTailBytes {
+							tailBuf = tailBuf[len(tailBuf)-maxTailBytes:]
+						}
+					}
+					_, _ = w.Write(chunk)
 					flusher.Flush()
 				}
 				if readErr != nil {
+					if !errors.Is(readErr, io.EOF) {
+						streamErr = readErr
+					}
 					break
 				}
 			}
 		} else {
-			_, _ = io.Copy(w, resp.Body)
+			n, cpErr := io.Copy(w, resp.Body)
+			totalRespBytes = int(n)
+			streamErr = cpErr
 		}
 		resp.Body.Close()
-		p.release(wk, false)
+
+		pt, ct, tt, tps := extractSSEUsageStats(tailBuf)
+		st := "ok"
+		errMsg := ""
+		if r.Context().Err() != nil {
+			st = "canceled"
+			errMsg = r.Context().Err().Error()
+		} else if streamErr != nil {
+			st = "error"
+			errMsg = streamErr.Error()
+		} else if resp.StatusCode >= 400 {
+			st = "error"
+			errMsg = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		}
+		p.release(wk, releaseOutcome{
+			status:           st,
+			httpStatus:       resp.StatusCode,
+			isStream:         true,
+			ttfbSec:          &ttfb,
+			respBytes:        totalRespBytes,
+			errorMsg:         errMsg,
+			promptTokens:     pt,
+			completionTokens: ct,
+			totalTokens:      tt,
+			tokensPerSec:     tps,
+		})
 		return
 	}
 
@@ -1102,6 +1468,27 @@ func main() {
 		log.Fatalf("pool-proxy: %v", err)
 	}
 	pool.cfgPath = *cfgPath
+
+	dbPath := strings.TrimSpace(cfg.TelemetryDBPath)
+	if dbPath == "" {
+		dbPath = filepath.Join(filepath.Dir(*cfgPath), "pool_telemetry.db")
+	}
+	store, err := openTelemetryStore(dbPath)
+	if err != nil {
+		log.Printf("pool-proxy: warning: failed to open telemetry sqlite at %s: %v (running in-memory only)", dbPath, err)
+	} else {
+		defer store.Close()
+		pool.store = store
+		now := pool.now().UTC()
+		if recent, qErr := store.QueryRange(context.Background(), now.Add(-7*24*time.Hour).UnixMilli(), now.UnixMilli()); qErr == nil && len(recent) > 0 {
+			if len(recent) > maxHistoryEvents {
+				recent = recent[len(recent)-maxHistoryEvents:]
+			}
+			pool.events = recent
+			pool.eventsVersion = uint64(len(recent))
+		}
+		log.Printf("pool-proxy: telemetry sqlite ready at %s", dbPath)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

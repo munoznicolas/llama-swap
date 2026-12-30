@@ -1,20 +1,36 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { WorkerInfo } from './nodes';
 
 export interface PoolEvent {
   id: number;
+  attempt?: number;
   worker: string;
   model: string;
   origin: string;
   prev_model?: string;
+  endpoint?: string;
+  http_method?: string;
+  is_stream?: boolean;
   swap: boolean;
   cold_load: boolean;
   enqueued_at: string;
   started_at: string;
   ended_at?: string;
+  started_at_ms?: number;
+  ended_at_ms?: number;
   wait_sec: number;
+  ttfb_sec?: number;
   run_sec: number;
+  total_sec?: number;
+  http_status?: number;
   status: string;
+  error_msg?: string;
+  req_bytes?: number;
+  resp_bytes?: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  total_tokens?: number;
+  tokens_per_sec?: number;
 }
 
 export interface WorkerMetrics {
@@ -23,6 +39,7 @@ export interface WorkerMetrics {
   swaps: number;
   busy_sec: number;
   wait_sec: number;
+  utilization_pct?: number;
 }
 
 export interface PoolMetrics {
@@ -34,8 +51,52 @@ export interface PoolMetrics {
   avg_wait_sec: number;
   max_wait_sec: number;
   avg_run_sec: number;
+  avg_ttfb_sec?: number;
   swap_rate_pct: number;
+  total_prompt_tokens?: number;
+  total_completion_tokens?: number;
   per_worker: Record<string, WorkerMetrics>;
+}
+
+type RangeKey = '1h' | '4h' | '12h' | '1d' | '3d' | '1w';
+
+interface RangePreset {
+  key: RangeKey;
+  label: string;
+  ms: number;
+  stepMs: number;
+  mode: 'time' | 'datetime' | 'date';
+}
+
+const TIME_RANGES: RangePreset[] = [
+  { key: '1h', label: '1H', ms: 1 * 3600_000, stepMs: 10 * 60_000, mode: 'time' },
+  { key: '4h', label: '4H', ms: 4 * 3600_000, stepMs: 30 * 60_000, mode: 'time' },
+  { key: '12h', label: '12H', ms: 12 * 3600_000, stepMs: 2 * 3600_000, mode: 'time' },
+  { key: '1d', label: '1D', ms: 24 * 3600_000, stepMs: 4 * 3600_000, mode: 'time' },
+  { key: '3d', label: '3D', ms: 3 * 24 * 3600_000, stepMs: 12 * 3600_000, mode: 'datetime' },
+  { key: '1w', label: '1W', ms: 7 * 24 * 3600_000, stepMs: 24 * 3600_000, mode: 'date' },
+];
+
+const RANGE_STORAGE_KEY = 'pool_timeline_range';
+
+function readInitialRange(): RangeKey {
+  try {
+    const saved = window.localStorage.getItem(RANGE_STORAGE_KEY);
+    if (TIME_RANGES.some((r) => r.key === saved)) {
+      return saved as RangeKey;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return '1h';
+}
+
+interface TelemetryResponse {
+  now_iso?: string;
+  from_ms: number;
+  to_ms: number;
+  events: PoolEvent[];
+  metrics: PoolMetrics;
 }
 
 interface GanttItem {
@@ -49,8 +110,12 @@ interface GanttItem {
   start_ms: number;
   end_ms: number;
   wait_sec: number;
+  ttfb_sec?: number;
   run_sec: number;
   status: string;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  tokens_per_sec?: number;
 }
 
 const MODEL_COLORS = [
@@ -70,6 +135,48 @@ const MODEL_PREFERRED: Record<string, string> = {
   'ic-light': '#fbbf24',
 };
 
+const TIME_HM_FMT = new Intl.DateTimeFormat(undefined, {
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+const TIME_HMS_FMT = new Intl.DateTimeFormat(undefined, {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+});
+
+const DATE_DM_FMT = new Intl.DateTimeFormat(undefined, {
+  day: '2-digit',
+  month: '2-digit',
+});
+
+function fmtTimeHM(ms: number): string {
+  return TIME_HM_FMT.format(new Date(ms));
+}
+
+function fmtTimeHMS(ms: number): string {
+  return TIME_HMS_FMT.format(new Date(ms));
+}
+
+function fmtDateDM(ms: number): string {
+  return DATE_DM_FMT.format(new Date(ms));
+}
+
+function fmtAxisTick(ms: number, mode: RangePreset['mode']): string {
+  const d = new Date(ms);
+  const isMidnight = d.getHours() === 0 && d.getMinutes() === 0;
+  if (mode === 'date') {
+    return fmtDateDM(ms);
+  }
+  if (mode === 'datetime' || isMidnight) {
+    return `${fmtDateDM(ms)} ${fmtTimeHM(ms)}`;
+  }
+  return fmtTimeHM(ms);
+}
+
 function fmtSec(sec: number): string {
   const s = Math.max(0, Number(sec || 0));
   if (s < 60) return `${s.toFixed(s < 10 ? 1 : 0)}s`;
@@ -78,7 +185,8 @@ function fmtSec(sec: number): string {
   return `${m}m ${String(r).padStart(2, '0')}s`;
 }
 
-function parseMs(raw?: string): number | null {
+function parseMs(raw?: string, fallbackMs?: number): number | null {
+  if (typeof fallbackMs === 'number' && fallbackMs > 0) return fallbackMs;
   if (!raw) return null;
   const ms = Date.parse(raw);
   return Number.isFinite(ms) ? ms : null;
@@ -92,33 +200,102 @@ function colorForModel(model: string, map: Map<string, string>): string {
   return next;
 }
 
+function buildTimeTicks(startMs: number, endMs: number, preset: RangePreset) {
+  const spanMs = Math.max(1, endMs - startMs);
+  const startDate = new Date(startMs);
+  const localMidnight = new Date(
+    startDate.getFullYear(),
+    startDate.getMonth(),
+    startDate.getDate(),
+  ).getTime();
+  const offsetFromMidnight = startMs - localMidnight;
+  const firstTick = localMidnight + Math.ceil(offsetFromMidnight / preset.stepMs) * preset.stepMs;
+
+  const ticks: Array<{ pct: number; label: string; ms: number }> = [];
+  for (let t = firstTick; t <= endMs; t += preset.stepMs) {
+    const pct = ((t - startMs) / spanMs) * 100;
+    if (pct < 2.5 || pct > 97.5) continue;
+    ticks.push({
+      pct,
+      ms: t,
+      label: fmtAxisTick(t, preset.mode),
+    });
+  }
+  return ticks;
+}
+
 export default function Timeline({
   workers,
-  events,
-  metrics,
+  fallbackEvents,
+  fallbackMetrics,
+  eventsVersion,
   nowIso,
   queueLength,
 }: {
   workers: WorkerInfo[];
-  events: PoolEvent[];
-  metrics: PoolMetrics;
+  fallbackEvents: PoolEvent[];
+  fallbackMetrics: PoolMetrics;
+  eventsVersion: number;
   nowIso?: string;
   queueLength: number;
 }) {
-  const [zoom, setZoom] = useState(1);
+  const [rangeKey, setRangeKey] = useState<RangeKey>(readInitialRange);
+  const [telemetry, setTelemetry] = useState<TelemetryResponse | null>(null);
+  const [loading, setLoading] = useState(false);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const scrollRef = useRef<HTMLDivElement | null>(null);
 
-  const { items, minMs, totalSec, modelColors, activeModels } = useMemo(() => {
-    const nowMs = parseMs(nowIso) ?? Date.now();
+  const preset = useMemo(
+    () => TIME_RANGES.find((r) => r.key === rangeKey) ?? TIME_RANGES[0],
+    [rangeKey],
+  );
+
+  const handleSelectRange = (next: RangeKey) => {
+    setRangeKey(next);
+    try {
+      window.localStorage.setItem(RANGE_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    fetch(`/pool/telemetry?range=${encodeURIComponent(rangeKey)}`, {
+      signal: controller.signal,
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: TelemetryResponse | null) => {
+        if (data) {
+          setTelemetry(data);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
+      });
+
+    return () => controller.abort();
+  }, [rangeKey, eventsVersion]);
+
+  const events = telemetry?.events ?? fallbackEvents;
+  const metrics = telemetry?.metrics ?? fallbackMetrics;
+
+  const { items, windowStartMs, windowEndMs, modelColors, activeModels } = useMemo(() => {
+    const nowMs = parseMs(nowIso) ?? telemetry?.to_ms ?? Date.now();
+    const endMs = nowMs;
+    const startMs = endMs - preset.ms;
     const list: GanttItem[] = [];
 
     for (const ev of events) {
-      const sMs = parseMs(ev.started_at);
+      const sMs = parseMs(ev.started_at, ev.started_at_ms);
       if (sMs === null) continue;
-      const eMs = parseMs(ev.ended_at) ?? sMs + Math.max(100, ev.run_sec * 1000);
+      const eMs = parseMs(ev.ended_at, ev.ended_at_ms) ?? sMs + Math.max(100, ev.run_sec * 1000);
+      if (eMs < startMs || sMs > endMs) continue;
       list.push({
-        key: `ev-${ev.id}-${ev.worker}-${ev.started_at}`,
+        key: `ev-${ev.id}-${ev.attempt ?? 1}-${ev.worker}-${ev.started_at}`,
         worker: ev.worker,
         model: ev.model || 'unknown',
         origin: ev.origin || 'direct',
@@ -128,8 +305,12 @@ export default function Timeline({
         start_ms: sMs,
         end_ms: Math.max(sMs + 200, eMs),
         wait_sec: Number(ev.wait_sec || 0),
+        ttfb_sec: ev.ttfb_sec,
         run_sec: Number(ev.run_sec || 0),
         status: ev.status || 'ok',
+        prompt_tokens: ev.prompt_tokens,
+        completion_tokens: ev.completion_tokens,
+        tokens_per_sec: ev.tokens_per_sec,
       });
     }
 
@@ -137,6 +318,7 @@ export default function Timeline({
       if (!wk.busy) continue;
       const sMs = parseMs(wk.active_started_at) ?? nowMs - wk.active_seconds * 1000;
       const eMs = Math.max(sMs + 200, nowMs);
+      if (eMs < startMs || sMs > endMs) continue;
       list.push({
         key: `live-${wk.name}-${wk.active_req_id ?? sMs}`,
         worker: wk.name,
@@ -157,37 +339,21 @@ export default function Timeline({
 
     const colors = new Map<string, string>();
     const modelTotals = new Map<string, number>();
-    let min = Number.POSITIVE_INFINITY;
-    let max = Number.NEGATIVE_INFINITY;
 
     for (const item of list) {
       colorForModel(item.model, colors);
       modelTotals.set(item.model, (modelTotals.get(item.model) || 0) + item.run_sec);
-      const itemStartWithWait = item.start_ms - item.wait_sec * 1000;
-      if (itemStartWithWait < min) min = itemStartWithWait;
-      if (item.end_ms > max) max = item.end_ms;
     }
 
-    if (!Number.isFinite(min) || !Number.isFinite(max)) {
-      return {
-        items: list,
-        minMs: nowMs,
-        totalSec: 1,
-        modelColors: colors,
-        activeModels: [] as Array<[string, number]>,
-      };
-    }
-
-    const span = Math.max(10, (max - min) / 1000);
     const models = Array.from(modelTotals.entries()).sort((a, b) => b[1] - a[1]);
     return {
       items: list,
-      minMs: min,
-      totalSec: span,
+      windowStartMs: startMs,
+      windowEndMs: endMs,
       modelColors: colors,
       activeModels: models,
     };
-  }, [events, workers, nowIso]);
+  }, [events, workers, nowIso, telemetry?.to_ms, preset.ms]);
 
   const selected = useMemo(() => {
     if (items.length === 0) return null;
@@ -198,30 +364,19 @@ export default function Timeline({
     return items[items.length - 1];
   }, [items, selectedKey]);
 
-  const tickCount = Math.max(6, Math.round(6 * zoom));
-  const ticks = Array.from({ length: tickCount }, (_, i) => {
-    const pct = (i / (tickCount - 1)) * 100;
-    const sec = (totalSec * i) / (tickCount - 1);
-    return { pct, sec };
-  });
+  const ticks = useMemo(
+    () => buildTimeTicks(windowStartMs, windowEndMs, preset),
+    [windowStartMs, windowEndMs, preset],
+  );
 
-  const handleWheel = (ev: React.WheelEvent<HTMLDivElement>) => {
-    const scroller = scrollRef.current;
-    if (!scroller) return;
-    if (ev.altKey || ev.ctrlKey) {
-      ev.preventDefault();
-      const factor = ev.deltaY < 0 ? 1.25 : 0.8;
-      setZoom((prev) => Math.max(1, Math.min(12, Number((prev * factor).toFixed(2)))));
-    }
-  };
-
-  const recentEvents = useMemo(() => [...events].reverse().slice(0, 20), [events]);
+  const windowSpanMs = Math.max(1, windowEndMs - windowStartMs);
+  const recentEvents = useMemo(() => [...events].reverse().slice(0, 50), [events]);
 
   return (
     <div className="tl-wrap">
       <div className="kpi-grid">
         <div className="kpi-card">
-          <span className="kpi-label">Requests</span>
+          <span className="kpi-label">Requests ({preset.label})</span>
           <span className="kpi-val">{metrics.total_requests}</span>
           <span className="kpi-sub">{metrics.errors} errores</span>
         </div>
@@ -252,25 +407,29 @@ export default function Timeline({
         <div className="tl-head">
           <div className="tl-head-left">
             <h2>Timeline por nodo</h2>
-            <span className="tl-sub">Espera en cola, ejecución, hits en caliente y swaps</span>
           </div>
           <div className="tl-controls">
-            <button type="button" className="tb-btn" onClick={() => setZoom((z) => Math.max(1, Number((z / 1.35).toFixed(2))))}>
-              −
-            </button>
-            <span className="node-tag mono">{Math.round(zoom * 100)}%</span>
-            <button type="button" className="tb-btn" onClick={() => setZoom((z) => Math.min(12, Number((z * 1.35).toFixed(2))))}>
-              +
-            </button>
-            <button type="button" className="tb-btn" onClick={() => setZoom(1)}>
-              Ajustar
-            </button>
+            <div className="range-group" role="group" aria-label="Rango temporal">
+              {TIME_RANGES.map((r) => (
+                <button
+                  key={r.key}
+                  type="button"
+                  aria-pressed={rangeKey === r.key}
+                  className={`range-chip mono${rangeKey === r.key ? ' is-active' : ''}`}
+                  onClick={() => handleSelectRange(r.key)}
+                >
+                  {r.label}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 
         {items.length === 0 ? (
           <div className="queue-empty">
-            Todavía no hay requests registrados en esta sesión de <code>pool-proxy</code>.
+            {loading
+              ? 'Cargando telemetría…'
+              : `No hay requests registrados en la última ventana de ${preset.label}.`}
           </div>
         ) : (
           <>
@@ -297,7 +456,7 @@ export default function Timeline({
 
             <div className="gantt-scroller">
               <div className="gantt-labels">
-                <div className="gantt-label-axis">Tiempo</div>
+                <div className="gantt-label-axis">Hora</div>
                 {workers.map((wk) => {
                   const wm = metrics.per_worker?.[wk.name];
                   const stateCls = !wk.healthy ? 'dot-err' : wk.paused ? 'dot-warn' : wk.busy ? 'dot-busy' : 'dot-ok';
@@ -316,12 +475,12 @@ export default function Timeline({
                 })}
               </div>
 
-              <div className="gantt-scroll-area" ref={scrollRef} onWheel={handleWheel}>
-                <div className="gantt-inner" style={{ width: `${Math.round(zoom * 100)}%` }}>
+              <div className="gantt-scroll-area">
+                <div className="gantt-inner">
                   <div className="gantt-axis">
-                    {ticks.map((t, idx) => (
-                      <span key={idx} className="gantt-tick" style={{ left: `${t.pct.toFixed(2)}%` }}>
-                        {fmtSec(t.sec)}
+                    {ticks.map((t) => (
+                      <span key={t.ms} className="gantt-tick" style={{ left: `${t.pct.toFixed(2)}%` }}>
+                        {t.label}
                       </span>
                     ))}
                   </div>
@@ -330,11 +489,18 @@ export default function Timeline({
                       {items
                         .filter((item) => item.worker === wk.name)
                         .map((item) => {
-                          const leftPct = Math.max(0, ((item.start_ms - minMs) / 1000 / totalSec) * 100);
-                          const widthPct = Math.max(0.6, ((item.end_ms - item.start_ms) / 1000 / totalSec) * 100);
-                          const waitLeftPct = Math.max(0, ((item.start_ms - item.wait_sec * 1000 - minMs) / 1000 / totalSec) * 100);
+                          const visStart = Math.max(windowStartMs, item.start_ms);
+                          const visEnd = Math.min(windowEndMs, item.end_ms);
+                          const leftPct = Math.max(0, ((visStart - windowStartMs) / windowSpanMs) * 100);
+                          const widthPct = Math.max(0.45, ((visEnd - visStart) / windowSpanMs) * 100);
+
+                          const waitStart = Math.max(windowStartMs, item.start_ms - item.wait_sec * 1000);
+                          const waitLeftPct = Math.max(0, ((waitStart - windowStartMs) / windowSpanMs) * 100);
                           const waitWidthPct = Math.max(0, leftPct - waitLeftPct);
-                          const bg = item.status === 'error' ? '#ef4444' : modelColors.get(item.model) || '#94a3b8';
+
+                          const bg = item.status === 'error' || item.status === 'failover'
+                            ? '#ef4444'
+                            : modelColors.get(item.model) || '#94a3b8';
                           const isSel = selected?.key === item.key;
                           const label = item.swap ? `⇄ ${item.model}` : item.model;
                           const transition = item.swap
@@ -342,7 +508,8 @@ export default function Timeline({
                             : item.cold_load
                               ? 'cold load'
                               : 'warm hit';
-                          const title = `${item.worker} · ${item.model} · ${item.origin} · espera ${fmtSec(item.wait_sec)} · run ${fmtSec(item.run_sec)} · ${transition} · ${item.status}`;
+                          const timeRange = `${fmtTimeHMS(item.start_ms)}–${fmtTimeHMS(item.end_ms)}`;
+                          const title = `${timeRange} · ${item.worker} · ${item.model} · ${item.origin} · espera ${fmtSec(item.wait_sec)} · run ${fmtSec(item.run_sec)} · ${transition} · ${item.status}`;
                           return (
                             <div key={item.key}>
                               {item.wait_sec >= 0.5 && waitWidthPct > 0.1 && (
@@ -375,13 +542,19 @@ export default function Timeline({
                   <strong>{selected.worker}</strong> · <code>{selected.model}</code> · <span>{selected.origin}</span>
                 </div>
                 <div className="gantt-detail-meta mono">
+                  {fmtTimeHMS(selected.start_ms)}–{fmtTimeHMS(selected.end_ms)}
+                  {' · '}
                   {selected.swap
                     ? `swap: ${selected.prev_model || '?'} → ${selected.model}`
                     : selected.cold_load
                       ? 'cold load'
                       : 'warm hit'}
                   {' · '}espera: {fmtSec(selected.wait_sec)}
+                  {typeof selected.ttfb_sec === 'number' ? ` · ttfb: ${fmtSec(selected.ttfb_sec)}` : ''}
                   {' · '}run: {fmtSec(selected.run_sec)}
+                  {typeof selected.completion_tokens === 'number'
+                    ? ` · ${selected.completion_tokens} tok${typeof selected.tokens_per_sec === 'number' ? ` (${selected.tokens_per_sec} t/s)` : ''}`
+                    : ''}
                   {' · '}estado: {selected.status}
                 </div>
               </div>
@@ -399,6 +572,7 @@ export default function Timeline({
             <table className="history-table">
               <thead>
                 <tr>
+                  <th>Hora</th>
                   <th>Nodo</th>
                   <th>Modelo</th>
                   <th>Origen</th>
@@ -409,21 +583,30 @@ export default function Timeline({
                 </tr>
               </thead>
               <tbody>
-                {recentEvents.map((ev) => (
-                  <tr key={`${ev.id}-${ev.started_at}`}>
-                    <td className="mono">{ev.worker}</td>
-                    <td>
-                      <span className="model-pill">{ev.model}</span>
-                    </td>
-                    <td>{ev.origin || 'direct'}</td>
-                    <td className="mono">
-                      {ev.swap ? `⇄ ${ev.prev_model || '?'}→` : ev.cold_load ? 'cold' : 'warm'}
-                    </td>
-                    <td className="mono">{fmtSec(ev.wait_sec)}</td>
-                    <td className="mono">{fmtSec(ev.run_sec)}</td>
-                    <td className={ev.status === 'error' ? 'st-err' : 'st-ok'}>{ev.status}</td>
-                  </tr>
-                ))}
+                {recentEvents.map((ev) => {
+                  const sMs = parseMs(ev.started_at, ev.started_at_ms);
+                  const timeLabel = sMs !== null
+                    ? (preset.mode === 'time' ? fmtTimeHMS(sMs) : `${fmtDateDM(sMs)} ${fmtTimeHM(sMs)}`)
+                    : '—';
+                  return (
+                    <tr key={`${ev.id}-${ev.attempt ?? 1}-${ev.started_at}`}>
+                      <td className="mono">{timeLabel}</td>
+                      <td className="mono">{ev.worker}</td>
+                      <td>
+                        <span className="model-pill">{ev.model}</span>
+                      </td>
+                      <td>{ev.origin || 'direct'}</td>
+                      <td className="mono">
+                        {ev.swap ? `⇄ ${ev.prev_model || '?'}→` : ev.cold_load ? 'cold' : 'warm'}
+                      </td>
+                      <td className="mono">{fmtSec(ev.wait_sec)}</td>
+                      <td className="mono">{fmtSec(ev.run_sec)}</td>
+                      <td className={ev.status === 'error' || ev.status === 'failover' ? 'st-err' : 'st-ok'}>
+                        {ev.status}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

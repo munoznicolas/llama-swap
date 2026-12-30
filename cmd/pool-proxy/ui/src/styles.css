@@ -190,6 +190,40 @@ body,
   gap: 6px;
 }
 
+.range-group {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.range-chip {
+  padding: 4px 9px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.range-chip:hover {
+  color: var(--text);
+}
+
+.range-chip.is-active {
+  background: var(--surface);
+  color: var(--accent);
+  border-color: var(--border);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
 .tb-btn {
   padding: 4px 10px;
   border-radius: 6px;
@@ -315,9 +349,6 @@ body,
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   white-space: nowrap;
 }
-
-.gantt-tick:first-child { transform: translateX(0); }
-.gantt-tick:last-child { transform: translateX(-100%); }
 
 .gantt-track {
   position: relative;

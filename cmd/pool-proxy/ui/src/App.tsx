@@ -16,6 +16,7 @@ interface PoolStatus {
   queue_length: number;
   queue: QueueItem[];
   events: PoolEvent[];
+  events_version?: number;
   metrics: PoolMetrics;
   recent_origins: string[];
   max_sticky_requests: number;
@@ -230,8 +231,9 @@ export default function App() {
       {tab === 'timeline' ? (
         <Timeline
           workers={status.workers}
-          events={status.events || []}
-          metrics={status.metrics || EMPTY_METRICS}
+          fallbackEvents={status.events || []}
+          fallbackMetrics={status.metrics || EMPTY_METRICS}
+          eventsVersion={status.events_version ?? 0}
           nowIso={status.now_iso}
           queueLength={status.queue_length}
         />
